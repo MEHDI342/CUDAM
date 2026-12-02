@@ -1,0 +1,44 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e ".[test]"
+      - run: pytest -q
+
+  # The only place the generated Metal can be compiled for real is macOS.
+  metal-compile:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -e .
+      - name: Translate the test kernels
+        run: cudam translate tests/kernels --metal-version 3.0 -o metal_output
+      - name: Compile them with Apple's Metal compiler
+        run: |
+          if ! xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+            xcodebuild -downloadComponent MetalToolchain || true
+          fi
+          if ! xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+            echo "::warning::Metal compiler not available on this runner; skipping"
+            exit 0
+          fi
+          for f in metal_output/*.metal; do
+            echo "== $f"
+            xcrun -sdk macosx metal -c "$f" -o "${f%.metal}.air"
+          done

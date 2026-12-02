@@ -1,171 +1,171 @@
-# CUDA-to-Metal MPS Translation Project
+# CUDAM — CUDA to Metal
 
 ![CUDAM Logo](assets/cudam_logo.png)
 
-## Introduction
+Apple silicon GPUs are great, but they don't run CUDA. CUDAM translates
+**CUDA kernels into Metal Shading Language (MSL)** and writes the **Swift code
+that launches them**, so porting a CUDA project to a Mac doesn't start with
+rewriting every kernel by hand.
 
-Hi there! This project is designed to tackle a pretty significant problem for developers who want to port their CUDA applications to Apple M1 devices.
+> **Status: 0.5, early but working.** Kernels like vector addition,
+> reductions, histograms, warp shuffles and tiled matrix multiplication
+> translate end to end. Host code (`main`, `cudaMalloc`, ...) and cuDNN are not
+> translated yet. When CUDAM meets something it can't translate faithfully,
+> it stops with the line number instead of guessing.
 
-Apple's M1 chips are amazing,im serious really really great but one major drawback is the lack of support for NVIDIA’s CUDA and cuDNN libraries. That’s where this project comes in. It’s all about providing developers with a tool to **automatically convert CUDA code** into **Metal Shading Language (MSL)**, enabling GPU-accelerated computations on M1 devices without having to rewrite the entire codebase from scratch.
+## Install
 
-Whether you're working with CUDA kernels or leveraging cuDNN for deep learning, this tool aims to make your life easier by automating the translation process, so you can focus on performance and results. Let's dive into the details!
-
----
-
-## Why Does This Matter?
-
-If you’ve ever tried to port CUDA code to a non-NVIDIA device, you know how painful it can be. The goal of this project is simple but powerful: **port CUDA code, including code that uses cuDNN, to Apple M1 GPUs** using **Metal** and **Metal Performance Shaders (MPS)**. This module will:
-- **Translate CUDA kernels** to MSL.
-- **Map cuDNN functions** to MPS equivalents.
-- Provide an easy-to-use **CLI and Python API** to automate the entire process.
-
-It’s like giving you a bridge between two worlds that don’t normally talk to each other—NVIDIA’s CUDA and Apple’s Metal.
-
----
-
-## Table of Contents
-1. [Project Overview](#project-overview)
-2. [Challenges & How We Solve Them](#challenges)
-3. [How It Works (The Tech Behind It)](#how-it-works)
-4. [Installation & Usage](#installation-usage)
-5. [Testing & Validation](#testing-validation)
-6. [Roadmap](#roadmap)
-7. [Risks & How We’re Tackling Them](#risks)
-8. [Contributing](#contributing)
-9. [Closing Thoughts](#closing-thoughts)
-
----
-
-## 1. Project Overview <a name="project-overview"></a>
-
-The **CUDA-to-Metal MPS Translation Project** is a PyPI module that automates the conversion of CUDA code into Metal code, specifically designed for Apple M1 devices. This includes translating CUDA kernels, mapping cuDNN functions to Metal Performance Shaders (MPS), and providing a simple way for developers to adapt their CUDA-based codebases to the M1 architecture.
-
----
-
-## 2. Challenges & How We Solve Them <a name="challenges"></a>
-
-### **Challenge 1**: CUDA and cuDNN are NVIDIA-specific and can’t run on Apple M1.
-- **Solution**: We translate CUDA code into **Metal Shading Language (MSL)** and map cuDNN functions to **MPS** equivalents.
-
-### **Challenge 2**: The GPU architectures between NVIDIA and Apple are very different.
-- **Solution**: We build mapping layers that handle architectural differences, like memory models and threading paradigms.
-
-### **Challenge 3**: There are performance gaps between CUDA/cuDNN and Metal/MPS.
-- **Solution**: After translating, we **optimize** the code using Apple’s GPU profiling tools and best practices to minimize these gaps.
-
----
-
-## 3. How It Works (The Tech Behind It) <a name="how-it-works"></a>
-
-Here’s a quick breakdown of how the project operates:
-
-### Core Components:
-- **CUDA Parser**: Reads and interprets CUDA code.
-- **Kernel Translator**: Converts CUDA kernels into **MSL**.
-- **cuDNN Mapper**: Maps cuDNN functions to **MPS** or other Metal-compatible equivalents.
-- **Host Code Adapter**: Translates the host-side CUDA runtime API into Metal’s API (works with both Swift and Objective-C).
-- **CLI Tool & Python API**: A friendly interface to help you use these features without getting lost in the details.
-
-### Data Flow:
-1. **Input**: Your CUDA source files.
-2. **Process**: We parse the code, translate kernels to Metal, and map cuDNN functions to MPS.
-3. **Output**: The result is Metal-compatible code that can run on Apple M1 devices.
-
----
-
-## 4. Installation & Usage <a name="installation-usage"></a>
-
-### Installation:
-
-Get started by installing the package from PyPI:
+CUDAM is not on PyPI yet. From a clone:
 
 ```bash
-pip install cuda_to_metal_mps
+pip install -e .            # installs the `cudam` command and libclang
+pip install -e ".[test]"    # + pytest
+```
 
-Usage:
+It uses libclang (installed from PyPI with the package) to parse CUDA, so you
+need **neither the CUDA toolkit nor an NVIDIA GPU** to translate. Running the
+result needs a Mac with Apple silicon.
 
-The command-line interface makes it easy to use:
+## Usage
 
-bash
+```bash
+cudam translate examples/vector_add/vector_add.cu -o metal_output/
+cudam translate my_project/kernels/ -o metal_output/      # every .cu in a folder
+```
 
-cuda_to_metal_mps translate --input my_cuda_project/ --output my_metal_project/ --language swift
+For each `.cu` file you get:
 
-Options:
+- `name.metal`: the kernels and the `__device__` functions they use;
+- `name.swift`: one class per kernel whose `encode(...)` method is the
+  equivalent of `kernel<<<grid, block, sharedBytes>>>(args...)`.
 
-    --input: Path to the CUDA source code.
-    --output: Where the translated Metal code should go.
-    --language: Choose between Swift or Objective-C for the host code.
-    --config: Optional config file to customize translations.
+Options: `--metal-version 3.2` (default `3.0`), `--no-swift`.
 
-Example Workflow:
+From Python:
 
-    Translate CUDA code:
+```python
+import cudam
 
-    bash
+result = cudam.translate_file("vector_add.cu")
+print(result.metal_source)
+for kernel in result.kernels:
+    print(kernel.name, [(b.index, b.name, b.kind) for b in kernel.bindings])
+print(result.warnings)
+```
 
-    cuda_to_metal_mps translate --input src/ --output metal_project/ --language swift
+### Example
 
-    Build the project in Xcode for running on your Apple M1 device.
+```cuda
+__global__ void vectorAdd(const float *a, const float *b, float *c, int n)
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        c[i] = a[i] + b[i];
+    }
+}
+```
 
-5. Testing & Validation <a name="testing-validation"></a>
+becomes
 
-Testing is crucial! Here’s how we ensure the module works as expected:
+```metal
+kernel void vectorAdd(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant int& n [[buffer(3)]],
+    uint3 threadIdx [[thread_position_in_threadgroup]],
+    uint3 blockIdx [[threadgroup_position_in_grid]],
+    uint3 blockDim [[threads_per_threadgroup]])
+{
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        c[i] = a[i] + b[i];
+    }
+}
+```
 
-    Unit Tests: We test individual components (like parsing and kernel translation).
-    Integration Tests: Run complete CUDA-to-Metal translations on sample projects.
-    Performance Tests: Compare the performance of translated Metal code with the original CUDA code.
+and the Swift side launches it with
+`kernel.encode(encoder, grid: ..., block: ..., a: bufA, b: bufB, c: bufC, n: Int32(n))`.
 
-6. Roadmap <a name="roadmap"></a>
+## What gets translated
 
-Here's what the next few weeks look like for this project:
+| CUDA | Metal |
+|---|---|
+| `__global__` kernel | `kernel void`, pointer args → `device T* [[buffer(i)]]`, values → `constant T& [[buffer(i)]]` |
+| `threadIdx`, `blockIdx`, `blockDim`, `gridDim`, `warpSize` | kernel attributes with the same names (`[[thread_position_in_threadgroup]]`, `[[threadgroups_per_grid]]`, `[[threads_per_simdgroup]]`, ...) |
+| `__device__` functions | `inline` functions; built-ins and `__constant__` data they read are passed as extra parameters |
+| `__shared__ T x[N]` | `threadgroup T x[N]` at kernel scope |
+| `extern __shared__ T x[]` | `threadgroup T* x [[threadgroup(0)]]` (size set by the Swift launcher) |
+| `__constant__` with initializer | program-scope `constant` |
+| `__constant__` without initializer | `constant T* [[buffer(i)]]` (bind the data you gave `cudaMemcpyToSymbol`) |
+| `__syncthreads()` | `threadgroup_barrier(mem_device \| mem_threadgroup)` |
+| `__syncwarp()`, `__shfl*_sync`, `__ballot_sync`, `__all_sync`, `__any_sync` | `simdgroup_barrier`, `simd_shuffle*`, `simd_ballot`, `simd_all`, `simd_any` |
+| `atomicAdd/Sub/Exch/Min/Max/And/Or/Xor` | `atomic_*_explicit` on `atomic_int` / `atomic_uint` / `atomic_float`; plain reads/writes of that memory become `atomic_load/store` |
+| `atomicCAS` | strong CAS helper built on `atomic_compare_exchange_weak_explicit` |
+| `sinf`, `sqrtf`, `fminf`, ... / `__sinf`, `__expf`, ... | `sin`, `sqrt`, `fmin`, ... / `fast::sin`, `fast::exp`, ... |
+| `float4`, `make_float4`, `uint3`, ... | `float4`, `float4(...)`, `uint3`, ... |
+| `__popc`, `__clz`, `__ffs`, `__brev`, `__ldg` | `popcount`, `clz`, 1-based `ctz` helper, `reverse_bits`, plain load |
+| `__threadfence[_block]` | `atomic_thread_fence` (needs `--metal-version 3.2`) |
 
-    Weeks 1-2-3-4-5: Set up project structure and identify core components.
-    Weeks 5-6-7-8-9-10: Develop the CUDA parser and kernel translator.
-    Weeks 11-12-13-14: Build the cuDNN-to-MPS mapper and host code adapter.
-    Weeks 15-16: Complete CLI tool, Python API, and start testing.
-    Weeks 16+: Optimize and release!
+## Limitations
 
-7. Risks & How We’re Tackling Them <a name="risks"></a>
-Risk 1: Not all cuDNN functions have a 1-to-1 MPS equivalent.
+- **Host code is not translated.** Use the generated Swift launchers and port
+  the allocation and copies yourself (`MTLBuffer` with `.storageModeShared`
+  plays the role of `cudaMallocManaged`).
+- **No double precision** on Apple GPUs: `double` becomes `float` (with a warning).
+- **3-component vectors** (`float3`, ...) are 16 bytes in Metal and 12 in CUDA;
+  CUDAM warns when buffer layouts differ.
+- Not supported yet (CUDAM stops and says so): templates, cuDNN / cuBLAS,
+  textures, dynamic parallelism, `atomicInc/Dec`, `cbrtf`, `erff` and other
+  math functions Metal lacks, `__device__` global variables, function pointers.
+- `printf` is removed (with a warning) and `assert` is compiled out, as in a
+  release CUDA build.
 
-    Mitigation: Focus on mapping the most commonly used functions first and document any gaps.
+## Development
 
-Risk 2: Translated code might not match CUDA’s performance.
+```bash
+pip install -e ".[test]"
+pytest
+```
 
-    Mitigation: Use Apple’s profiling tools to identify and fix bottlenecks.
+`tests/kernels/` holds real CUDA kernels. Every generated `.metal` file is
+compiled as C++ by libclang against a stub of the Metal API
+(`tests/msl_check.py`), which catches malformed code and wrong calls on any OS.
+On macOS, CI also compiles the output with Apple's Metal compiler.
 
-8. Contributing <a name="contributing"></a>
+Layout:
 
-Want to help make this project better? Awesome! Here's how you can contribute:
+```
+cudam/
+  parser/       libclang → AST (cuda_prelude.py declares the CUDA built-ins)
+  translator/   AST → MSL, plus the description of each kernel's bindings
+  generator/    Swift launchers
+  cli.py        `cudam translate`
+legacy/         earlier modules (cuDNN mapper, ObjC generator, optimizers,
+                native interop, templates) not wired into the pipeline yet
+```
 
-    Fork the repository.
-    Create a new branch for your feature or fix.
-    Open a pull request with a description of what you’ve changed.
+## Roadmap
 
-Whether it’s adding new features, improving performance, or fixing bugs, every contribution is welcome! 💡
-9. Closing Thoughts <a name="closing-thoughts"></a>
+1. Translate host code (`cudaMalloc`/`cudaMemcpy`/launches) into Swift.
+2. Templates.
+3. cuDNN → Metal Performance Shaders (see `legacy/translator/cudnn_mapper.py`).
+4. Run the translated kernels on Apple silicon in CI and compare with
+   reference results.
 
-This project is just getting started, but it already has the potential to make a big impact for developers working with Apple’s M1 devices. By building a tool that automates the hard work of porting CUDA code to Metal, we’re opening up new possibilities for GPU acceleration on non-NVIDIA hardware.
+## Contributing
 
-Feel free to dive in, give it a try, and let me know what you think! 🚀
+Fork, create a branch, open a pull request. Bug reports with a small `.cu`
+file that fails are the most useful thing you can send.
 
-vbnet
-
-
-### Key Differences:
-- **Human-friendly tone**: I’ve written it as if you’re speaking directly to your audience.
-- **Real-world impact**: I focused on the *why* behind the project to make it clear why it’s important.
-- **Conversational**: This will resonate more with other developers, especially students and researchers.
-
-Let me know if you’d like to tweak anything further!
-
-⚠️ **DISCLAIMER**: I'm working on this project and multiple others ones on my free-time and at side of my studies and work,so be kind ,Also This is still version 0.01, and many classes,files,functionalities...  are not yet implemented. Feel free to contribute by adding missing files or such or even improving existing ones if you think yours offers a better solution.
+⚠️ **DISCLAIMER**: I'm working on this project and multiple other ones in my
+free time, on the side of my studies and work, so be kind. Many features are
+not implemented yet. Feel free to contribute.
 
 ## Legal Disclaimer
 
-This project is created for **educational purposes** only and is not intended for commercial use. I do not own or claim to own any rights to Apple’s M1 architecture, Metal, Metal Performance Shaders (MPS), or NVIDIA’s CUDA and cuDNN libraries. All trademarks, logos, and brand names are the property of their respective owners.
+This project is created for **educational purposes** only and is not intended for commercial use. I do not own or claim to own any rights to Apple's M1 architecture, Metal, Metal Performance Shaders (MPS), or NVIDIA's CUDA and cuDNN libraries. All trademarks, logos, and brand names are the property of their respective owners.
 
 The purpose of this project is to provide developers with a tool to aid in learning about and experimenting with code translation between CUDA and Metal, and to explore the GPU capabilities of different architectures. **No warranties** are made regarding the completeness, reliability, or accuracy of the code and translations generated by this project. Use of this project is **at your own risk**.
 
 By using or contributing to this project, you acknowledge and agree that this is an independent work and is not affiliated with, endorsed by, or associated with Apple, NVIDIA, or any other company mentioned.
-
