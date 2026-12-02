@@ -1,6 +1,6 @@
 import logging
-import os
-from typing import Dict, Optional
+
+from typing import Any, Dict, Optional
 from logging.handlers import RotatingFileHandler, TimedRotatingFileHandler
 
 class CudaLogger:
@@ -14,28 +14,9 @@ class CudaLogger:
         return cls._instance
 
     def _configure_root_logger(self):
-        root_logger = logging.getLogger()
-        root_logger.setLevel(logging.DEBUG)
-
-        # Console handler
-        console_handler = logging.StreamHandler()
-        console_handler.setLevel(logging.INFO)
-        console_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s')
-        console_handler.setFormatter(console_formatter)
-        root_logger.addHandler(console_handler)
-
-        # File handler
-        log_dir = "logs"
-        os.makedirs(log_dir, exist_ok=True)
-        file_handler = RotatingFileHandler(
-            filename=os.path.join(log_dir, "cuda_to_metal.log"),
-            maxBytes=10 * 1024 * 1024,  # 10 MB
-            backupCount=5
-        )
-        file_handler.setLevel(logging.DEBUG)
-        file_formatter = logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(filename)s:%(lineno)d - %(message)s')
-        file_handler.setFormatter(file_formatter)
-        root_logger.addHandler(file_handler)
+        # A library must not configure the root logger or write log files on
+        # import: the application (or cudam.cli) decides where logs go.
+        logging.getLogger("cudam").addHandler(logging.NullHandler())
 
     def get_logger(self, name: str) -> logging.Logger:
         if name not in self._loggers:

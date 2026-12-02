@@ -22,3 +22,6 @@ CUDAM/problems.py
 # Avoid pylint error outputs and logs
 *.pylint.log
 babouchka.txt
+
+# Local virtual environment
+.venv/

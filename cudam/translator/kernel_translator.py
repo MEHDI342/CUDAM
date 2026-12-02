@@ -1,1027 +1,891 @@
-from typing import Dict, List, Optional, Set, Union, Any, Tuple
-import re
-from threading import Lock, RLock
-import logging
-import time
-from pathlib import Path
-import hashlib
-import traceback
+"""
+CUDAM AST → Metal Shading Language.
 
-from ..utils.error_handler import CudaTranslationError, CudaParseError
-from ..utils.logger import get_logger
-from ..utils.metal_equivalents import get_metal_equivalent, translate_cuda_call_to_metal
+Design rules:
+
+* Never emit something that silently means something else. When a CUDA
+  construct has no faithful Metal equivalent, raise
+  :class:`CudaNotSupportedError` with the source line instead of guessing.
+* CUDA built-in variables become kernel parameters with the same names
+  (``uint3 threadIdx [[thread_position_in_threadgroup]]`` ...), so index
+  arithmetic is emitted unchanged.
+* The translation also returns a description of every kernel's bindings,
+  which the Swift generator uses to write the launch code.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
+
+from .. import __version__
+from ..parser.ast_nodes import (
+    ArraySubscript, BinaryOp, BreakStmt, Call, CaseStmt, Cast, CompoundStmt,
+    Conditional, ContinueStmt, CUDAExpressionNode, CUDAKernel, CUDANode,
+    CUDASharedMemory, CUDAStatement, CUDAType, DeclRef, DeclStmt, DoWhileStmt,
+    ExprStmt, ForStmt, FunctionNode, IfStmt, InitList, Literal, MemberAccess,
+    NullStmt, Paren, ReturnStmt, SizeOf, StructDecl, SwitchStmt,
+    TranslationUnit, UnaryOp, VariableDecl, WhileStmt,
+)
 from ..utils.cuda_to_metal_type_mapping import (
-    map_cuda_type_to_metal, is_vector_type, get_vector_component_type, get_vector_size
+    DIFFERENT_LAYOUT_TYPES, LOSSY_TYPES, is_vector_type, map_cuda_type_to_metal,
 )
-from ..utils.mapping_tables import (
-    METAL_TYPES, METAL_FUNCTIONS, METAL_ATTRIBUTES, METAL_ADDRESS_SPACES,
-    METAL_MEMORY_FLAGS, METAL_THREAD_MAPPING
-)
-from ..core.parser.ast_nodes import (
-    CUDANode, CUDAKernel, CUDAParameter, CUDAType, CUDAQualifier,
-    CUDAExpressionNode, CUDAStatement, CUDASharedMemory, CUDABarrier
-)
+from ..utils.error_handler import CudaNotSupportedError, CudaTranslationError
+from ..utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+INDENT = "    "
+
+# CUDA built-in variable → Metal kernel attribute.
+BUILTIN_VARIABLES: Dict[str, Tuple[str, str]] = {
+    "threadIdx": ("uint3", "thread_position_in_threadgroup"),
+    "blockIdx": ("uint3", "threadgroup_position_in_grid"),
+    "blockDim": ("uint3", "threads_per_threadgroup"),
+    "gridDim": ("uint3", "threadgroups_per_grid"),
+    "warpSize": ("uint", "threads_per_simdgroup"),
+}
+
+# Identifiers that are keywords or type names in MSL but legal in CUDA.
+METAL_RESERVED = {
+    "kernel", "vertex", "fragment", "device", "constant", "threadgroup",
+    "thread", "half", "uchar", "ushort", "uint", "ulong", "sampler", "texture",
+    "access", "patch", "visible", "metal", "mesh", "object",
+}
+
+# Same name in Metal, possibly after stripping CUDA's "f" suffix.
+MATH_FUNCTIONS = {
+    "sqrt", "rsqrt", "exp", "exp2", "exp10", "log", "log2", "log10", "sin",
+    "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "asinh",
+    "acosh", "atanh", "fabs", "floor", "ceil", "trunc", "round", "rint", "pow",
+    "fmin", "fmax", "fmod", "atan2", "copysign", "fdim", "fma",
+}
+# Exist in CUDA, not in the Metal standard library.
+MATH_WITHOUT_METAL_EQUIVALENT = {
+    "cbrt", "expm1", "log1p", "erf", "erfc", "tgamma", "lgamma", "hypot",
+}
+FAST_MATH = {
+    "__sinf": "fast::sin", "__cosf": "fast::cos", "__tanf": "fast::tan",
+    "__expf": "fast::exp", "__exp10f": "fast::exp10", "__logf": "fast::log",
+    "__log2f": "fast::log2", "__log10f": "fast::log10", "__powf": "fast::pow",
+    "__fdividef": "fast::divide", "__saturatef": "saturate",
+}
+SIMPLE_RENAMES = {
+    "min": "min", "max": "max", "abs": "abs", "isnan": "isnan",
+    "isinf": "isinf", "isfinite": "isfinite", "__brev": "reverse_bits",
+    "__clz": "clz",
+}
+ATOMIC_RMW = {
+    "atomicAdd": "atomic_fetch_add_explicit",
+    "atomicSub": "atomic_fetch_sub_explicit",
+    "atomicExch": "atomic_exchange_explicit",
+    "atomicMin": "atomic_fetch_min_explicit",
+    "atomicMax": "atomic_fetch_max_explicit",
+    "atomicAnd": "atomic_fetch_and_explicit",
+    "atomicOr": "atomic_fetch_or_explicit",
+    "atomicXor": "atomic_fetch_xor_explicit",
+}
+ATOMIC_FUNCTIONS = set(ATOMIC_RMW) | {"atomicCAS", "atomicInc", "atomicDec"}
+ATOMIC_TYPES = {"int": "atomic_int", "unsigned int": "atomic_uint", "float": "atomic_float"}
+COMPOUND_TO_ATOMIC = {
+    "+=": "atomic_fetch_add_explicit", "-=": "atomic_fetch_sub_explicit",
+    "&=": "atomic_fetch_and_explicit", "|=": "atomic_fetch_or_explicit",
+    "^=": "atomic_fetch_xor_explicit",
+}
+SHUFFLES = {
+    "__shfl_sync": "simd_shuffle", "__shfl_up_sync": "simd_shuffle_up",
+    "__shfl_down_sync": "simd_shuffle_down", "__shfl_xor_sync": "simd_shuffle_xor",
+    "__shfl": "simd_shuffle", "__shfl_up": "simd_shuffle_up",
+    "__shfl_down": "simd_shuffle_down", "__shfl_xor": "simd_shuffle_xor",
+}
+RELAXED = "memory_order_relaxed"
+
+
+# ----------------------------------------------------------------------------
+# Results
+# ----------------------------------------------------------------------------
+
+@dataclass
+class Binding:
+    """One ``[[buffer(i)]]`` argument of a translated kernel.
+
+    ``kind`` is ``"buffer"`` (CUDA pointer parameter), ``"value"`` (CUDA
+    by-value parameter, set with ``setBytes``) or ``"symbol"`` (a
+    ``__constant__`` variable, which CUDA fills with ``cudaMemcpyToSymbol``).
+    """
+
+    index: int
+    name: str
+    kind: str
+    cuda_type: CUDAType
+    metal_type: str
+
+
+@dataclass
+class ThreadgroupBinding:
+    """``extern __shared__`` array → ``[[threadgroup(i)]]``; its size is set by the host."""
+
+    index: int
+    name: str
+    metal_type: str
+
+
+@dataclass
+class KernelInfo:
+    name: str
+    bindings: List[Binding] = field(default_factory=list)
+    threadgroup_bindings: List[ThreadgroupBinding] = field(default_factory=list)
+    metal_source: str = ""
+
+
+@dataclass
+class TranslationResult:
+    metal_source: str
+    kernels: List[KernelInfo]
+    warnings: List[str]
+
+
+# ----------------------------------------------------------------------------
+# Per-function state
+# ----------------------------------------------------------------------------
+
+@dataclass
+class _FunctionContext:
+    function: FunctionNode
+    is_kernel: bool
+    # variable name -> Metal address space of what it points to / lives in
+    spaces: Dict[str, str] = field(default_factory=dict)
+    # variable name -> Metal atomic type (atomic_int ...)
+    atomics: Dict[str, str] = field(default_factory=dict)
+    # atomic variables that are scalars (``__shared__ int count``), not arrays
+    atomic_scalars: Set[str] = field(default_factory=set)
+    builtins: Set[str] = field(default_factory=set)
+    symbols: List[VariableDecl] = field(default_factory=list)
+
+
 class KernelTranslator:
-    """
-    Production-grade CUDA kernel translator with comprehensive Metal optimization support.
-    Thread-safe implementation for high-performance translation pipelines.
+    """Translate a parsed CUDA :class:`TranslationUnit` to one Metal source file."""
 
-    This class handles the translation of CUDA kernels into Metal Shading Language (MSL),
-    including advanced optimizations and hardware-specific considerations for Apple Silicon.
+    def __init__(self, metal_version: str = "3.0"):
+        try:
+            major, minor = (int(p) for p in metal_version.split(".")[:2])
+        except ValueError as exc:
+            raise ValueError(f"Invalid Metal version {metal_version!r}") from exc
+        self.metal_version = (major, minor)
+        self._reset()
 
-    Features:
-    - Thread-safe implementation with fine-grained locking
-    - Smart caching for high-performance translation
-    - Comprehensive error detection and reporting
-    - Multi-level optimization pipeline
-    - Hardware-aware translation targeting Apple M1/M2/M3 capabilities
-    """
+    def _reset(self):
+        self.warnings: List[str] = []
+        self._helpers: Dict[str, str] = {}
+        self._tu: Optional[TranslationUnit] = None
+        self._device_functions: Dict[str, FunctionNode] = {}
+        self._constants: Dict[str, VariableDecl] = {}
+        # device function name -> {param index: address space}
+        self._param_spaces: Dict[str, Dict[int, str]] = {}
+        # function name -> built-in variables and __constant__ symbols it
+        # reads, directly or through the device functions it calls
+        self._implicit: Dict[str, List[str]] = {}
+        self._ctx: Optional[_FunctionContext] = None
 
-    def __init__(self, metal_target_version: str = "2.4", optimization_level: int = 2):
-        """
-        Initialize the KernelTranslator with specific optimization settings.
+    # ------------------------------------------------------------------ API
 
-        Args:
-            metal_target_version: Target Metal API version (defaults to 2.4)
-            optimization_level: Optimization aggressiveness level (0-3, default 2)
-                0: No optimizations
-                1: Basic optimizations (memory coalescing, barrier optimizations)
-                2: Intermediate optimizations (SIMD usage, loop unrolling)
-                3: Aggressive optimizations (vectorization, memory layout)
-        """
-        # Thread safety - use RLock for re-entrancy support
-        self._lock = RLock()
+    def translate(self, tu: TranslationUnit) -> TranslationResult:
+        self._reset()
+        self._tu = tu
+        for item in tu.unsupported:
+            self._warn(f"skipped: {item}")
 
-        # Translation state
-        self._translation_cache: Dict[str, str] = {}
-        self._kernel_metadata: Dict[str, Dict[str, Any]] = {}
-        self._validation_cache: Dict[str, bool] = {}
-
-        # Feature tracking
-        self.used_features: Set[str] = set()
-        self.required_headers: Set[str] = set()
-
-        # Configuration
-        self.metal_target_version = metal_target_version
-        self.optimization_level = optimization_level
-
-        # Initialize hardware-specific limits for Apple Silicon
-        self.metal_limits = {
-            'max_threads_per_group': 1024,
-            'max_total_threadgroup_memory': 32768,  # 32KB
-            'simd_width': 32,
-            'max_threadgroups_per_grid': (65535, 65535, 65535),
-            'max_buffer_size': 256 * 1024 * 1024,  # 256MB for typical devices
-            'registers_per_threadgroup': 16384,
-            'max_constant_buffer_size': 64 * 1024,  # 64KB
-            'texture_buffer_alignment': 16
+        functions = [d for d in tu.declarations if isinstance(d, FunctionNode)]
+        self._device_functions = {f.name: f for f in functions if not f.is_kernel}
+        self._constants = {
+            d.name: d for d in tu.declarations
+            if isinstance(d, VariableDecl) and d.is_constant
         }
+        self._implicit = self._implicit_inputs(functions)
 
-        # Performance metrics
-        self.metrics = {
-            'translations': 0,
-            'cache_hits': 0,
-            'translation_time_total': 0.0,
-            'validation_time_total': 0.0,
-            'optimization_time_total': 0.0
-        }
+        # Kernels first: their call sites tell us the address space of the
+        # pointer parameters of the device functions they call. Device
+        # functions are then done callers-first (reverse source order).
+        kernels = [self._translate_kernel(k) for k in functions if k.is_kernel]
+        device_code: Dict[str, str] = {}
+        for function in reversed([f for f in functions if not f.is_kernel]):
+            device_code[function.name] = self._translate_device_function(function)
 
-        logger.info(
-            f"KernelTranslator initialized with Metal {metal_target_version} target "
-            f"and optimization level {optimization_level}"
-        )
+        parts = [
+            f"// Generated by CUDAM {__version__} from "
+            f"{_basename(tu.filename) or 'CUDA source'}.",
+            "// Regenerate it instead of editing it by hand.",
+            "#include <metal_stdlib>",
+            "using namespace metal;",
+        ]
+        if self._helpers:
+            parts += ["", "// ---- CUDA compatibility helpers ----"]
+            parts += list(self._helpers.values())
+        structs = self._used_structs(tu)
+        if structs:
+            parts += [""] + [self._translate_struct(s) for s in structs]
+        initialized = [c for c in self._constants.values() if c.init is not None]
+        if initialized:
+            parts.append("")
+            for constant in initialized:
+                parts.append(f"constant {self._declarator(constant.var_type, constant.name)}"
+                             f" = {self._expr(constant.init)};")
+        for function in functions:
+            parts.append("")
+            if function.is_kernel:
+                parts.append(next(k.metal_source for k in kernels if k.name == function.name))
+            else:
+                parts.append(device_code[function.name])
+
+        if not kernels:
+            self._warn("no __global__ kernel found")
+        return TranslationResult("\n".join(parts) + "\n", kernels, list(self.warnings))
 
     def translate_kernel(self, kernel: CUDAKernel) -> str:
-        """
-        Translate a CUDA kernel function to Metal Shading Language (MSL).
-        Thread-safe implementation with caching and profiling.
+        """Translate one kernel on its own (no device functions or constants)."""
+        result = self.translate(TranslationUnit(declarations=[kernel]))
+        return result.kernels[0].metal_source
 
-        Args:
-            kernel: CUDA kernel AST node to translate
+    # ------------------------------------------------------------ functions
 
-        Returns:
-            str: Translated Metal shader function
+    def _translate_kernel(self, kernel: CUDAKernel) -> KernelInfo:
+        ctx = self._begin(kernel, is_kernel=True)
+        info = KernelInfo(name=kernel.name)
+        params: List[str] = []
 
-        Raises:
-            CudaTranslationError: If translation fails due to incompatible CUDA features
-            CudaParseError: If AST node structure is invalid
-            Exception: For other unexpected errors
-        """
-        try:
-            # Generate cache key based on kernel hash and optimization level
-            kernel_hash = self._compute_kernel_hash(kernel)
-            cache_key = f"{kernel.name}:{kernel_hash}:{self.optimization_level}"
+        for index, param in enumerate(kernel.parameters):
+            ptype = param.param_type
+            name = _ident(param.name)
+            if ptype.pointer_depth > 1:
+                self._unsupported(param, f"pointer-to-pointer parameter '{param.name}'")
+            self._check_type(ptype, param)
+            if ptype.is_pointer:
+                base = ctx.atomics.get(param.name) or self._metal_type(ptype.name)
+                const = "const " if ptype.is_const and param.name not in ctx.atomics else ""
+                params.append(f"device {const}{base}* {name} [[buffer({index})]]")
+                ctx.spaces[param.name] = "device"
+                info.bindings.append(Binding(index, name, "buffer", ptype, base))
+            else:
+                metal = self._metal_type(ptype.name)
+                params.append(f"constant {metal}& {name} [[buffer({index})]]")
+                info.bindings.append(Binding(index, name, "value", ptype, metal))
 
-            # Check cache with proper locking
-            with self._lock:
-                if cache_key in self._translation_cache:
-                    self.metrics['cache_hits'] += 1
-                    logger.debug(f"Cache hit for kernel: {kernel.name}")
-                    return self._translation_cache[cache_key]
+        next_index = len(kernel.parameters)
+        for symbol in ctx.symbols:
+            metal = self._metal_type(symbol.var_type.name)
+            name = _ident(symbol.name)
+            if symbol.var_type.is_array:
+                params.append(f"constant {metal}* {name} [[buffer({next_index})]]")
+            else:
+                params.append(f"constant {metal}& {name} [[buffer({next_index})]]")
+            ctx.spaces[symbol.name] = "constant"
+            info.bindings.append(Binding(next_index, name, "symbol", symbol.var_type, metal))
+            next_index += 1
 
-            # Performance tracking
-            translation_start = time.time()
-            logger.info(f"Translating kernel: {kernel.name}")
-
-            # Reset used features for this translation
-            self.used_features = set()
-
-            # Validation phase
-            validation_start = time.time()
-            self._validate_kernel(kernel)
-            validation_time = time.time() - validation_start
-            self.metrics['validation_time_total'] += validation_time
-
-            # Step 1: Generate Metal kernel signature
-            signature = self._generate_metal_signature(kernel)
-
-            # Step 2: Generate kernel body
-            body = self._translate_kernel_body(kernel)
-
-            # Step 3: Apply optimizations based on level
-            if self.optimization_level > 0:
-                optimization_start = time.time()
-                body = self._optimize_kernel_body(body, kernel)
-                optimization_time = time.time() - optimization_start
-                self.metrics['optimization_time_total'] += optimization_time
-
-            # Step 4: Combine signature and body
-            metal_kernel = f"{signature} {{\n{body}\n}}"
-
-            # Step 5: Final validation
-            self._validate_metal_code(metal_kernel)
-
-            # Update metrics and cache result
-            with self._lock:
-                self.metrics['translations'] += 1
-                self._translation_cache[cache_key] = metal_kernel
-                self._kernel_metadata[kernel.name] = {
-                    'thread_dimensions': self._get_kernel_thread_dimensions(kernel),
-                    'shared_memory_size': self._get_kernel_shared_memory_size(kernel),
-                    'used_features': self.used_features.copy(),
-                    'parameter_count': len(kernel.parameters),
-                    'translation_timestamp': time.time()
-                }
-
-            translation_time = time.time() - translation_start
-            self.metrics['translation_time_total'] += translation_time
-            logger.info(
-                f"Successfully translated kernel {kernel.name} in {translation_time:.2f}s"
+        shared = [n for n in kernel.traverse() if isinstance(n, CUDASharedMemory)]
+        dynamic = [s for s in shared if s.is_dynamic]
+        if len(dynamic) > 1:
+            self._warn(
+                f"{kernel.name}: several extern __shared__ arrays alias the same "
+                f"memory in CUDA but get separate threadgroup buffers in Metal"
             )
-            return metal_kernel
+        for index, decl in enumerate(dynamic):
+            metal = ctx.atomics.get(decl.name) or self._metal_type(decl.var_type.name)
+            name = _ident(decl.name)
+            params.append(f"threadgroup {metal}* {name} [[threadgroup({index})]]")
+            ctx.spaces[decl.name] = "threadgroup"
+            info.threadgroup_bindings.append(ThreadgroupBinding(index, name, metal))
 
-        except CudaTranslationError as e:
-            logger.error(f"Translation error in kernel {kernel.name}: {str(e)}")
-            raise
-        except CudaParseError as e:
-            logger.error(f"Parse error in kernel {kernel.name}: {str(e)}")
-            raise
-        except Exception as e:
-            error_msg = f"Unexpected error translating kernel {kernel.name}: {str(e)}"
-            stack_trace = traceback.format_exc()
-            logger.error(f"{error_msg}\n{stack_trace}")
-            raise CudaTranslationError(error_msg)
+        for builtin in BUILTIN_VARIABLES:
+            if builtin in ctx.builtins:
+                metal_type, attribute = BUILTIN_VARIABLES[builtin]
+                params.append(f"{metal_type} {builtin} [[{attribute}]]")
 
-    def translate_ast(self, root: CUDANode) -> str:
-        """
-        Translate an entire CUDA AST to Metal code.
+        body: List[str] = []
+        for decl in shared:
+            if decl.is_dynamic:
+                continue
+            ctx.spaces[decl.name] = "threadgroup"
+            base = ctx.atomics.get(decl.name) or self._metal_type(decl.var_type.name)
+            body.append(INDENT + "threadgroup " + self._declarator(decl.var_type, decl.name, base) + ";")
+        if body:
+            body.insert(0, INDENT + "// CUDA __shared__ memory")
+            body.append("")
+        body += self._block_lines(kernel.body, 1)
 
-        Args:
-            root: CUDA AST root node
+        signature = f"kernel void {kernel.name}(\n" + ",\n".join(INDENT + p for p in params) + ")"
+        info.metal_source = signature + "\n{\n" + "\n".join(body) + "\n}"
+        self._ctx = None
+        return info
 
-        Returns:
-            str: Complete Metal shader file
-        """
-        metal_lines = []
+    def _translate_device_function(self, function: FunctionNode) -> str:
+        ctx = self._begin(function, is_kernel=False)
+        if any(isinstance(n, CUDASharedMemory) for n in function.traverse()):
+            self._unsupported(function, "__shared__ declared in a device function")
+        if ctx.atomics:
+            self._unsupported(function, "atomics in a device function")
 
-        # Process all nodes and collect required features
-        self._collect_required_features(root)
-
-        # Generate Metal headers
-        metal_lines.append(self._generate_metal_headers())
-
-        # Add any required utility functions
-        utility_functions = self._generate_utility_functions()
-        if utility_functions:
-            metal_lines.append(utility_functions)
-
-        device_functions = []
-        kernels = []
-        constants = []
-
-        for node in root.children:
-            if isinstance(node, CUDAKernel):
-                kernels.append(self.translate_kernel(node))
-            elif self._is_device_function(node):
-                device_functions.append(self._translate_device_function(node))
-            elif self._is_constant_memory(node):
-                constants.append(self._translate_constant_memory(node))
-
-        if constants:
-            metal_lines.append("// Global Constants")
-            metal_lines.extend(constants)
-            metal_lines.append("")
-
-        if device_functions:
-            metal_lines.append("// Device Functions")
-            metal_lines.extend(device_functions)
-            metal_lines.append("")
-
-        if kernels:
-            metal_lines.append("// Kernel Functions")
-            metal_lines.extend(kernels)
-
-        return "\n".join(metal_lines)
-
-    def _compute_kernel_hash(self, kernel: CUDAKernel) -> str:
-        """
-        Compute a hash of the kernel AST for caching purposes.
-        """
-        kernel_repr = f"{kernel.name}:{kernel.line}:{kernel.column}"
-        for param in kernel.parameters:
-            kernel_repr += f":{param.name}:{param.param_type}:{int(param.is_pointer)}"
-        kernel_repr += f":{len(kernel.body)}"
-        return hashlib.md5(kernel_repr.encode()).hexdigest()
-
-    def _validate_kernel(self, kernel: CUDAKernel):
-        """
-        Validate kernel for Metal compatibility with comprehensive checks.
-        """
-        validation_errors = []
-
-        # 1. Check thread limits
-        if (hasattr(kernel, 'max_threads_per_block') and
-                kernel.max_threads_per_block > self.metal_limits['max_threads_per_group']):
-            validation_errors.append(
-                f"Kernel {kernel.name} exceeds Metal's max threads per group limit "
-                f"({kernel.max_threads_per_block} > {self.metal_limits['max_threads_per_group']})"
-            )
-
-        # 2. Check for unsupported features
-        unsupported_features = self._detect_unsupported_features(kernel)
-        for feature in unsupported_features:
-            validation_errors.append(f"Unsupported CUDA feature detected: {feature}")
-
-        # 3. Check shared memory limits
-        shared_memory_size = self._get_kernel_shared_memory_size(kernel)
-        if shared_memory_size > self.metal_limits['max_total_threadgroup_memory']:
-            validation_errors.append(
-                f"Shared memory usage ({shared_memory_size} bytes) exceeds Metal limit "
-                f"({self.metal_limits['max_total_threadgroup_memory']} bytes)"
-            )
-
-        # 4. Check parameter count
-        if len(kernel.parameters) > self.metal_limits['max_buffer_size']:
-            validation_errors.append(
-                f"Kernel {kernel.name} has {len(kernel.parameters)} parameters, exceeding "
-                f"Metal's limit of {self.metal_limits['max_buffer_size']}"
-            )
-
-        if validation_errors:
-            error_msg = f"Kernel {kernel.name} validation failed:\n" + "\n".join(
-                f"- {error}" for error in validation_errors
-            )
-            raise CudaTranslationError(error_msg)
-
-    def _detect_unsupported_features(self, kernel: CUDAKernel) -> List[str]:
-        """
-        Detect CUDA features not supported in Metal.
-        """
-        unsupported_features = []
-        for node in kernel.traverse():
-            if (isinstance(node, CUDAExpressionNode) and
-                    hasattr(node, 'function') and node.function):
-                func_name = node.function
-                # Dynamic parallelism, 3D textures, driver API calls
-                if any(fname in func_name for fname in ['cudaLaunch', 'cuLaunch']):
-                    unsupported_features.append(f"Dynamic parallelism ({func_name})")
-                if 'tex3D' in func_name:
-                    unsupported_features.append(f"3D texture operations ({func_name})")
-                if func_name.startswith('cu') and not func_name.startswith('cuda'):
-                    unsupported_features.append(f"CUDA driver API call ({func_name})")
-        return unsupported_features
-
-    def _get_kernel_shared_memory_size(self, kernel: CUDAKernel) -> int:
-        """
-        Calculate total shared memory usage of a kernel.
-        """
-        total_size = 0
-        for node in kernel.traverse():
-            if isinstance(node, CUDASharedMemory):
-                element_size = self._get_type_size(node.data_type)
-                array_size = getattr(node, 'size', 1)
-                total_size += element_size * array_size
-        return total_size
-
-    def _get_type_size(self, type_name: str) -> int:
-        """
-        Get size in bytes of a CUDA data type.
-        """
-        type_sizes = {
-            'char': 1,
-            'unsigned char': 1,
-            'short': 2,
-            'unsigned short': 2,
-            'int': 4,
-            'unsigned int': 4,
-            'long': 4,
-            'unsigned long': 4,
-            'long long': 8,
-            'unsigned long long': 8,
-            'float': 4,
-            'double': 8,
-            'bool': 1
-        }
-        if is_vector_type(type_name):
-            base_type = get_vector_component_type(type_name)
-            vec_size = get_vector_size(type_name)
-            base_size = type_sizes.get(base_type, 4)
-            return base_size * vec_size
-        return type_sizes.get(type_name, 4)
-
-    def _get_kernel_thread_dimensions(self, kernel: CUDAKernel) -> Tuple[int, int, int]:
-        """
-        Extract thread dimensions from kernel properties.
-        """
-        dimensions = (256, 1, 1)
-        if hasattr(kernel, 'block_dim'):
-            dimensions = kernel.block_dim
-        elif hasattr(kernel, 'max_threads_per_block'):
-            max_threads = kernel.max_threads_per_block
-            dimensions = (max_threads, 1, 1)
-        return dimensions
-
-    def _generate_metal_signature(self, kernel: CUDAKernel) -> str:
-        """
-        Generate Metal kernel signature with proper attributes and parameters.
-        """
-        signature = "kernel void "
-        signature += kernel.name
-
+        spaces = self._param_spaces.get(function.name, {})
         params = []
-        buffer_index = 0
-        for param in kernel.parameters:
-            metal_param = self._translate_kernel_parameter(param, buffer_index)
-            params.append(metal_param)
-            buffer_index += 1
+        for index, param in enumerate(function.parameters):
+            ptype = param.param_type
+            self._check_type(ptype, param)
+            if ptype.pointer_depth > 1:
+                self._unsupported(param, f"pointer-to-pointer parameter '{param.name}'")
+            if ptype.is_pointer:
+                space = spaces.get(index, "device")
+                ctx.spaces[param.name] = space
+                const = "const " if ptype.is_const else ""
+                params.append(f"{space} {const}{self._metal_type(ptype.name)}* {_ident(param.name)}")
+            else:
+                params.append(self._declarator(ptype, param.name))
+        # Built-ins and __constant__ symbols are kernel arguments in Metal, so
+        # device functions that read them receive them as extra parameters.
+        for builtin in BUILTIN_VARIABLES:
+            if builtin in ctx.builtins:
+                params.append(f"{BUILTIN_VARIABLES[builtin][0]} {builtin}")
+        for symbol in ctx.symbols:
+            metal = self._metal_type(symbol.var_type.name)
+            pointer = "*" if symbol.var_type.is_array else "&"
+            params.append(f"constant {metal}{pointer} {_ident(symbol.name)}")
+            ctx.spaces[symbol.name] = "constant"
+        ret = self._declarator(function.return_type, "").strip()
+        if function.return_type.is_pointer:
+            self._unsupported(function, "device function returning a pointer")
+        lines = self._block_lines(function.body, 1)
+        self._ctx = None
+        return f"inline {ret} {function.name}({', '.join(params)})\n{{\n" + "\n".join(lines) + "\n}"
 
-        thread_params = [
-            "uint3 thread_position_in_grid [[thread_position_in_grid]]",
-            "uint3 threadgroup_position_in_grid [[threadgroup_position_in_grid]]",
-            "uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]]",
-            "uint3 threadgroup_size [[threads_per_threadgroup]]"
-        ]
-        params.extend(thread_params)
+    def _begin(self, function: FunctionNode, is_kernel: bool) -> _FunctionContext:
+        ctx = _FunctionContext(function=function, is_kernel=is_kernel)
+        self._ctx = ctx
+        implicit = self._implicit.get(function.name, [])
+        ctx.builtins = {name for name in implicit if name in BUILTIN_VARIABLES}
+        ctx.symbols = [self._constants[name] for name in implicit if name in self._constants]
+        for node in function.traverse():
+            if isinstance(node, Call) and node.callee in ATOMIC_FUNCTIONS and node.args:
+                self._register_atomic(node, function)
+        return ctx
 
-        signature += "(\n    " + ",\n    ".join(params) + "\n)"
-        return signature
+    def _implicit_inputs(self, functions: List[FunctionNode]) -> Dict[str, List[str]]:
+        """Built-ins and uninitialized ``__constant__`` symbols each function needs."""
+        uses: Dict[str, Set[str]] = {}
+        calls: Dict[str, Set[str]] = {}
+        for function in functions:
+            local_names = {p.name for p in function.parameters}
+            local_names |= {n.name for n in function.traverse() if isinstance(n, VariableDecl)}
+            direct = set()
+            callees = set()
+            for node in function.traverse():
+                if isinstance(node, DeclRef) and node.name not in local_names:
+                    constant = self._constants.get(node.name)
+                    if node.name in BUILTIN_VARIABLES or (constant is not None and constant.init is None):
+                        direct.add(node.name)
+                elif isinstance(node, Call) and node.callee in self._device_functions:
+                    callees.add(node.callee)
+            uses[function.name] = direct
+            calls[function.name] = callees
+        changed = True
+        while changed:  # propagate through the call graph until stable
+            changed = False
+            for name, callees in calls.items():
+                for callee in callees:
+                    missing = uses.get(callee, set()) - uses[name]
+                    if missing:
+                        uses[name] |= missing
+                        changed = True
+        order = list(BUILTIN_VARIABLES) + list(self._constants)
+        return {name: [n for n in order if n in needed] for name, needed in uses.items()}
 
-    def _translate_kernel_parameter(self, param: CUDAParameter, buffer_index: int) -> str:
-        """
-        Translate a CUDA kernel parameter to Metal.
-        """
-        metal_type = map_cuda_type_to_metal(param.param_type)
-        address_space = ""
-        if param.is_pointer:
-            address_space = "device "
-            if CUDAQualifier.CONST in param.qualifiers:
-                address_space = "constant "
+    def _register_atomic(self, call: Call, function: FunctionNode):
+        if call.callee in ("atomicInc", "atomicDec"):
+            self._unsupported(call, f"{call.callee} (wrap-around atomics have no Metal equivalent)")
+        target = _root_name(call.args[0])
+        decls = {p.name: p.param_type for p in function.parameters}
+        for node in function.traverse():
+            if isinstance(node, VariableDecl):
+                decls[node.name] = node.var_type
+        value_type = decls.get(target)
+        if target is None or value_type is None:
+            self._unsupported(call, f"{call.callee} on an address that is not a parameter or __shared__ array")
+        is_param = target in {p.name for p in function.parameters}
+        is_shared = any(isinstance(n, CUDASharedMemory) and n.name == target
+                        for n in function.traverse())
+        if not (is_param or is_shared):
+            self._unsupported(call, f"{call.callee} on local variable '{target}'")
+        atomic = ATOMIC_TYPES.get(value_type.name)
+        if atomic is None:
+            self._unsupported(call, f"{call.callee} on '{value_type.name}' (Metal atomics: int, uint, float)")
+        if atomic == "atomic_float":
+            if self.metal_version < (3, 0):
+                self._unsupported(call, "float atomics need Metal 3.0 or newer")
+            if is_shared:
+                self._unsupported(call, "float atomics on threadgroup memory")
+            if call.callee not in ("atomicAdd", "atomicExch"):
+                self._unsupported(call, f"{call.callee} on float")
+        self._ctx.atomics[target] = atomic
+        if not value_type.is_pointer and not value_type.is_array:
+            self._ctx.atomic_scalars.add(target)
 
-        if param.is_pointer:
-            return f"{address_space}{metal_type}* {param.name} [[buffer({buffer_index})]]"
-        else:
-            return f"constant {metal_type}& {param.name} [[buffer({buffer_index})]]"
+    # ---------------------------------------------------------- statements
 
-    def _translate_kernel_body(self, kernel: CUDAKernel) -> str:
-        """
-        Translate CUDA kernel body to Metal.
-        """
-        body_lines = []
-        body_lines.append(self._generate_thread_index_mapping())
+    def _block_lines(self, stmt: Optional[CUDAStatement], depth: int) -> List[str]:
+        if stmt is None:
+            return []
+        if isinstance(stmt, CompoundStmt):
+            lines: List[str] = []
+            for child in stmt.statements:
+                lines += self._statement(child, depth)
+            return lines
+        return self._statement(stmt, depth)
 
-        shared_mem_decls = []
-        for node in kernel.traverse():
-            if isinstance(node, CUDASharedMemory):
-                shared_mem_decls.append(self._translate_shared_memory(node))
-        if shared_mem_decls:
-            body_lines.append("\n    // Shared memory declarations")
-            body_lines.extend(shared_mem_decls)
+    def _statement(self, stmt: CUDAStatement, depth: int) -> List[str]:
+        pad = INDENT * depth
+        if isinstance(stmt, CompoundStmt):
+            return [pad + "{"] + self._block_lines(stmt, depth + 1) + [pad + "}"]
+        if isinstance(stmt, DeclStmt):
+            return [pad + line for line in self._declarations(stmt)]
+        if isinstance(stmt, ExprStmt):
+            return [pad + self._expr(stmt.expr) + ";"]
+        if isinstance(stmt, IfStmt):
+            lines = [pad + f"if ({self._expr(stmt.condition)}) {{"]
+            lines += self._block_lines(stmt.then_branch, depth + 1)
+            else_branch = stmt.else_branch
+            while isinstance(else_branch, IfStmt):  # keep "else if" chains flat
+                lines.append(pad + f"}} else if ({self._expr(else_branch.condition)}) {{")
+                lines += self._block_lines(else_branch.then_branch, depth + 1)
+                else_branch = else_branch.else_branch
+            if else_branch is not None:
+                lines.append(pad + "} else {")
+                lines += self._block_lines(else_branch, depth + 1)
+            return lines + [pad + "}"]
+        if isinstance(stmt, ForStmt):
+            init = ""
+            if isinstance(stmt.init, DeclStmt):
+                # "int i = 0, j = n": the type is written once.
+                decls = stmt.init.declarations
+                init = self._declarations(DeclStmt(decls[:1]))[0].rstrip(";")
+                for decl in decls[1:]:
+                    init += ", " + _ident(decl.name)
+                    if decl.init is not None:
+                        init += " = " + self._expr(decl.init)
+            elif isinstance(stmt.init, ExprStmt):
+                init = self._expr(stmt.init.expr)
+            cond = self._expr(stmt.condition) if stmt.condition else ""
+            inc = self._expr(stmt.increment) if stmt.increment else ""
+            lines = [pad + f"for ({init}; {cond}; {inc}) {{"]
+            return lines + self._block_lines(stmt.body, depth + 1) + [pad + "}"]
+        if isinstance(stmt, WhileStmt):
+            lines = [pad + f"while ({self._expr(stmt.condition)}) {{"]
+            return lines + self._block_lines(stmt.body, depth + 1) + [pad + "}"]
+        if isinstance(stmt, DoWhileStmt):
+            lines = [pad + "do {"] + self._block_lines(stmt.body, depth + 1)
+            return lines + [pad + f"}} while ({self._expr(stmt.condition)});"]
+        if isinstance(stmt, SwitchStmt):
+            lines = [pad + f"switch ({self._expr(stmt.condition)}) {{"]
+            return lines + self._block_lines(stmt.body, depth + 1) + [pad + "}"]
+        if isinstance(stmt, CaseStmt):
+            label = "default:" if stmt.value is None else f"case {self._expr(stmt.value)}:"
+            return [INDENT * (depth - 1) + label] + self._statement(stmt.body, depth)
+        if isinstance(stmt, ReturnStmt):
+            return [pad + (f"return {self._expr(stmt.value)};" if stmt.value else "return;")]
+        if isinstance(stmt, BreakStmt):
+            return [pad + "break;"]
+        if isinstance(stmt, ContinueStmt):
+            return [pad + "continue;"]
+        if isinstance(stmt, NullStmt):
+            return [pad + ";"]
+        self._unsupported(stmt, f"statement {type(stmt).__name__}")
 
-        body_lines.append("\n    // Kernel implementation")
-        for stmt in kernel.body:
-            translated = self._translate_statement(stmt)
-            body_lines.append(translated)
+    def _declarations(self, stmt: DeclStmt) -> List[str]:
+        ctx = self._ctx
+        out = []
+        for decl in stmt.declarations:
+            if isinstance(decl, CUDASharedMemory):
+                continue  # hoisted to the top of the kernel
+            if decl.is_constant:
+                self._unsupported(decl, "__constant__ declared inside a function")
+            self._check_type(decl.var_type, decl)
+            space = None
+            if decl.var_type.is_pointer:
+                space = self._address_space(decl.init) if decl.init is not None else None
+                if space is None:
+                    space = "device"
+                    self._warn(f"line {decl.location.line}: assuming pointer '{decl.name}' "
+                               f"points to device memory")
+                ctx.spaces[decl.name] = space
+            elif decl.var_type.is_array:
+                ctx.spaces[decl.name] = "thread"
+            text = self._declarator(decl.var_type, decl.name, space=space)
+            if decl.var_type.is_const and not decl.var_type.is_pointer:
+                text = "const " + text
+            if decl.init is not None:
+                text += " = " + self._expr(decl.init)
+            out.append(text + ";")
+        return out
 
-        # Return joined string with indentation
-        return "\n    ".join([""] + body_lines)
+    # --------------------------------------------------------- expressions
 
-    def _generate_thread_index_mapping(self) -> str:
-        """
-        Generate CUDA-to-Metal thread index mapping for compatibility.
-        """
-        lines = [
-            "// CUDA thread indexing compatibility",
-            "const uint3 blockIdx = threadgroup_position_in_grid;",
-            "const uint3 threadIdx = thread_position_in_threadgroup;",
-            "const uint3 blockDim = threadgroup_size;",
-            "const uint3 gridDim = (thread_position_in_grid + threadgroup_size - 1) / threadgroup_size;",
-            (
-                "const uint globalIdx = thread_position_in_grid.x + "
-                "thread_position_in_grid.y * gridDim.x * blockDim.x + "
-                "thread_position_in_grid.z * gridDim.x * gridDim.y * blockDim.x * blockDim.y;"
-            ),
-            "",
-            "// SIMD group calculations for warp-level operations",
-            "const uint simdLaneId = thread_position_in_threadgroup.x & 0x1F;",
-            "const uint simdGroupId = thread_position_in_threadgroup.x >> 5;"
-        ]
-        return "\n    ".join(lines)
-
-    def _translate_shared_memory(self, node: CUDASharedMemory) -> str:
-        """
-        Translate CUDA shared memory declaration to Metal threadgroup memory.
-        """
-        self.used_features.add("threadgroup_memory")
-        metal_type = map_cuda_type_to_metal(node.data_type)
-        return f"threadgroup {metal_type} {node.name}[{node.size}];  // CUDA shared memory"
-
-    def _translate_statement(self, stmt: CUDAStatement, indent: int = 0) -> str:
-        """
-        Translate a CUDA statement to Metal code with proper indentation.
-        """
-        indent_str = "    " * indent
-        if stmt.kind == "compound":
-            return self._translate_compound_statement(stmt, indent)
-        elif stmt.kind == "if":
-            return self._translate_if_statement(stmt, indent)
-        elif stmt.kind == "for":
-            return self._translate_for_statement(stmt, indent)
-        elif stmt.kind == "while":
-            return self._translate_while_statement(stmt, indent)
-        elif stmt.kind == "return":
-            return self._translate_return_statement(stmt, indent)
-        elif stmt.kind == "declaration":
-            return self._translate_declaration_statement(stmt, indent)
-        elif stmt.kind == "call":
-            return self._translate_call_statement(stmt, indent)
-        else:
-            return f"{indent_str}// Unhandled statement type: {stmt.kind}"
-
-    def _translate_compound_statement(self, stmt: CUDAStatement, indent: int) -> str:
-        """
-        Translate a compound statement (block) with proper scope management.
-
-        Args:
-            stmt: CUDA compound statement
-            indent: Indentation level
-
-        Returns:
-            str: Translated Metal compound statement
-        """
-        indent_str = "    " * indent
-        lines = [f"{indent_str}{{  // Compound statement begin"]
-
-        for child in stmt.children:
-            child_translation = self._translate_statement(child, indent + 1)
-            if child_translation:
-                lines.append(child_translation)
-
-        lines.append(f"{indent_str}}}  // Compound statement end")
-        return "\n".join(lines)
-
-    def _translate_if_statement(self, stmt: CUDAStatement, indent: int) -> str:
-        """
-        Translate an if statement with condition and branches.
-        """
-        indent_str = "    " * indent
-        condition = "true"
-        if hasattr(stmt, 'condition') and stmt.condition:
-            condition = self._translate_expression(stmt.condition)
-
-        lines = [f"{indent_str}if ({condition}) {{"]
-
-        if hasattr(stmt, 'then_branch') and stmt.then_branch:
-            for child in stmt.then_branch:
-                translated = self._translate_statement(child, indent + 1)
-                if translated:
-                    lines.append(translated)
-        lines.append(f"{indent_str}}}")
-
-        if hasattr(stmt, 'else_branch') and stmt.else_branch:
-            lines.append(f"{indent_str}else {{")
-            for child in stmt.else_branch:
-                translated = self._translate_statement(child, indent + 1)
-                if translated:
-                    lines.append(translated)
-            lines.append(f"{indent_str}}}")
-
-        return "\n".join(lines)
-
-    def _translate_for_statement(self, stmt: CUDAStatement, indent: int) -> str:
-        """
-        Translate a for loop with appropriate Metal semantics.
-        """
-        indent_str = "    " * indent
-        init = ""
-        condition = "true"
-        increment = ""
-
-        if hasattr(stmt, 'init') and stmt.init:
-            init = self._translate_expression(stmt.init)
-        if hasattr(stmt, 'condition') and stmt.condition:
-            condition = self._translate_expression(stmt.condition)
-        if hasattr(stmt, 'increment') and stmt.increment:
-            increment = self._translate_expression(stmt.increment)
-
-        # Optional loop unrolling
-        if self.optimization_level >= 2 and self._is_unrollable_loop(stmt):
-            return self._generate_unrolled_loop(stmt, indent)
-
-        lines = [f"{indent_str}for ({init}; {condition}; {increment}) {{"]
-        if hasattr(stmt, 'body') and stmt.body:
-            for child in stmt.body:
-                translated = self._translate_statement(child, indent + 1)
-                if translated:
-                    lines.append(translated)
-        lines.append(f"{indent_str}}}")
-        return "\n".join(lines)
-
-    def _is_unrollable_loop(self, stmt: CUDAStatement) -> bool:
-        """
-        Determine if a for loop is a candidate for unrolling.
-        """
-        if self.optimization_level < 2:
-            return False
-        # Placeholder for real checks
-        return False
-
-    def _generate_unrolled_loop(self, stmt: CUDAStatement, indent: int) -> str:
-        """
-        Generate an unrolled version of a for loop.
-        """
-        indent_str = "    " * indent
-        return (
-                f"{indent_str}// Loop unrolling optimization would be applied here\n"
-                + self._translate_for_statement(stmt, indent)
-        )
-
-    def _translate_while_statement(self, stmt: CUDAStatement, indent: int) -> str:
-        """
-        Translate a while loop to Metal.
-        """
-        indent_str = "    " * indent
-        condition = "true"
-        if hasattr(stmt, 'condition') and stmt.condition:
-            condition = self._translate_expression(stmt.condition)
-
-        lines = [f"{indent_str}while ({condition}) {{"]
-        if hasattr(stmt, 'body') and stmt.body:
-            for child in stmt.body:
-                translated = self._translate_statement(child, indent + 1)
-                if translated:
-                    lines.append(translated)
-        lines.append(f"{indent_str}}}")
-        return "\n".join(lines)
-
-    def _translate_return_statement(self, stmt: CUDAStatement, indent: int) -> str:
-        """
-        Translate a return statement to Metal.
-        """
-        indent_str = "    " * indent
-        if hasattr(stmt, 'expression') and stmt.expression:
-            expr = self._translate_expression(stmt.expression)
-            return f"{indent_str}return {expr};"
-        return f"{indent_str}return;"
-
-    def _translate_declaration_statement(self, stmt: CUDAStatement, indent: int) -> str:
-        """
-        Translate variable declarations to Metal.
-        """
-        indent_str = "    " * indent
-        declarations = []
-        for child in stmt.children:
-            if hasattr(child, 'var_type') and hasattr(child, 'name'):
-                metal_type = map_cuda_type_to_metal(child.var_type)
-                addr_space = ""
-                if getattr(child, 'is_pointer', False):
-                    addr_space = "thread "
-                if hasattr(child, 'qualifiers'):
-                    if CUDAQualifier.SHARED in child.qualifiers:
-                        addr_space = "threadgroup "
-                        self.used_features.add("threadgroup_memory")
-                    elif CUDAQualifier.CONST in child.qualifiers:
-                        addr_space = "constant "
-
-                if getattr(child, 'is_pointer', False):
-                    declarations.append(f"{indent_str}{addr_space}{metal_type}* {child.name};")
-                else:
-                    declarations.append(f"{indent_str}{addr_space}{metal_type} {child.name};")
-        return "\n".join(declarations)
-
-    def _translate_call_statement(self, stmt: CUDAStatement, indent: int) -> str:
-        """
-        Translate a function call statement to Metal.
-        """
-        indent_str = "    " * indent
-        if hasattr(stmt, 'expression') and hasattr(stmt.expression, 'spelling'):
-            func_name = stmt.expression.spelling
-            if func_name == "__syncthreads":
-                self.used_features.add("barrier")
-                return f"{indent_str}threadgroup_barrier(mem_flags::mem_threadgroup);  // __syncthreads()"
-
-        if hasattr(stmt, 'expression'):
-            expr = self._translate_expression(stmt.expression)
-            return f"{indent_str}{expr};"
-        return f"{indent_str}// Unknown call statement"
-
-    def _translate_expression(self, expr: Optional[CUDAExpressionNode]) -> str:
-        """
-        Translate a CUDA expression to Metal.
-        """
+    def _expr(self, expr: Optional[CUDAExpressionNode]) -> str:
         if expr is None:
             return ""
+        if isinstance(expr, Literal):
+            if expr.text.startswith('"'):
+                self._unsupported(expr, "string literal")
+            return expr.text
+        if isinstance(expr, DeclRef):
+            if self._is_atomic_lvalue(expr):
+                return f"atomic_load_explicit(&{_ident(expr.name)}, {RELAXED})"
+            return _ident(expr.name)
+        if isinstance(expr, Paren):
+            return f"({self._expr(expr.inner)})"
+        if isinstance(expr, BinaryOp):
+            return self._binary(expr)
+        if isinstance(expr, UnaryOp):
+            return self._unary(expr)
+        if isinstance(expr, ArraySubscript):
+            text = f"{self._expr(expr.base)}[{self._expr(expr.index)}]"
+            if self._is_atomic_lvalue(expr):
+                return f"atomic_load_explicit(&{text}, {RELAXED})"
+            return text
+        if isinstance(expr, MemberAccess):
+            return f"{self._expr(expr.base)}{'->' if expr.arrow else '.'}{expr.member}"
+        if isinstance(expr, Call):
+            return self._call(expr)
+        if isinstance(expr, Cast):
+            target = expr.target
+            if target.is_pointer:
+                space = self._address_space(expr.operand) or "device"
+                const = "const " if target.is_const else ""
+                type_text = f"{space} {const}{self._metal_type(target.name)}{'*' * target.pointer_depth}"
+            else:
+                type_text = self._metal_type(target.name)
+            return f"({type_text})({self._expr(expr.operand)})"
+        if isinstance(expr, Conditional):
+            return (f"{self._expr(expr.condition)} ? {self._expr(expr.if_true)}"
+                    f" : {self._expr(expr.if_false)}")
+        if isinstance(expr, InitList):
+            return "{" + ", ".join(self._expr(i) for i in expr.items) + "}"
+        if isinstance(expr, SizeOf):
+            if expr.target is not None:
+                if expr.target.name in DIFFERENT_LAYOUT_TYPES:
+                    self._warn(f"line {expr.location.line}: sizeof({expr.target.name}) differs "
+                               f"between CUDA and Metal (Metal pads 3-component vectors)")
+                return f"sizeof({self._metal_type(expr.target.name)}{'*' * expr.target.pointer_depth})"
+            return f"sizeof({self._expr(expr.operand)})"
+        self._unsupported(expr, f"expression {type(expr).__name__}")
 
-        if hasattr(expr, 'kind'):
-            kind = getattr(expr, 'kind', '')
-            if kind in ("BINARY_OPERATOR", "binary_operator"):
-                return self._translate_binary_operator(expr)
-            elif kind in ("UNARY_OPERATOR", "unary_operator"):
-                return self._translate_unary_operator(expr)
-            elif kind in ("CALL_EXPR", "call_expr"):
-                return self._translate_call_expr(expr)
-            elif kind in ("DECL_REF_EXPR", "decl_ref_expr"):
-                return self._translate_decl_ref_expr(expr)
-            elif kind in ("INTEGER_LITERAL", "integer_literal"):
-                return str(getattr(expr, 'value', 0))
-            elif kind in ("FLOATING_LITERAL", "floating_literal"):
-                return str(getattr(expr, 'value', 0.0))
-            elif kind in ("ARRAY_SUBSCRIPT_EXPR", "array_subscript_expr"):
-                return self._translate_array_subscript(expr)
-            elif kind in ("MEMBER_EXPR", "member_expr"):
-                return self._translate_member_expr(expr)
+    def _binary(self, expr: BinaryOp) -> str:
+        if self._is_atomic_lvalue(expr.lhs):
+            target = self._address_of(expr.lhs)
+            value = self._expr(expr.rhs)
+            if expr.op == "=":
+                return f"atomic_store_explicit({target}, {value}, {RELAXED})"
+            if expr.op in COMPOUND_TO_ATOMIC:
+                return f"{COMPOUND_TO_ATOMIC[expr.op]}({target}, {value}, {RELAXED})"
+            self._unsupported(expr, f"'{expr.op}' on an atomic variable")
+        return f"{self._expr(expr.lhs)} {expr.op} {self._expr(expr.rhs)}"
 
-        if hasattr(expr, 'spelling') and expr.spelling:
-            return expr.spelling
+    def _unary(self, expr: UnaryOp) -> str:
+        if expr.op in ("++", "--") and self._is_atomic_lvalue(expr.operand):
+            func = "atomic_fetch_add_explicit" if expr.op == "++" else "atomic_fetch_sub_explicit"
+            return f"{func}({self._address_of(expr.operand)}, 1, {RELAXED})"
+        if expr.op == "&":
+            return self._address_of(expr.operand)
+        if expr.op == "*" and self._is_atomic_lvalue(expr):
+            return f"atomic_load_explicit({self._expr(expr.operand)}, {RELAXED})"
+        operand = self._expr(expr.operand)
+        if expr.postfix:
+            return operand + expr.op
+        if operand.startswith(expr.op[-1]):
+            return f"{expr.op} {operand}"  # avoid "- -x" becoming "--x"
+        return expr.op + operand
 
-        return "/* Untranslated expression */"
+    def _address_of(self, expr: CUDAExpressionNode) -> str:
+        """``&expr`` without turning an atomic element into a load."""
+        if isinstance(expr, ArraySubscript):
+            return f"&{self._expr(expr.base)}[{self._expr(expr.index)}]"
+        if isinstance(expr, DeclRef):
+            return f"&{_ident(expr.name)}"
+        if isinstance(expr, UnaryOp) and expr.op == "*":
+            return self._expr(expr.operand)
+        text = self._expr(expr)
+        return f"&{text}" if text.isidentifier() else f"&({text})"
 
-    def _translate_binary_operator(self, expr: CUDAExpressionNode) -> str:
-        left = self._translate_expression(getattr(expr, 'left', None))
-        right = self._translate_expression(getattr(expr, 'right', None))
-        operator = getattr(expr, 'operator', '')
-        metal_operator = operator
-
-        if operator == '/':
-            if self._is_integer_expr(expr.left) and self._is_integer_expr(expr.right):
-                return f"({left} / float({right}))"
-        return f"({left} {metal_operator} {right})"
-
-    def _is_integer_expr(self, expr: Optional[CUDAExpressionNode]) -> bool:
-        if expr is None:
+    def _is_atomic_lvalue(self, expr: CUDAExpressionNode) -> bool:
+        if self._ctx is None or not self._ctx.atomics:
             return False
-        if hasattr(expr, 'type'):
-            type_str = getattr(expr, 'type', '')
-            return any(int_type in type_str for int_type in
-                       ['int', 'long', 'short', 'char', 'unsigned'])
+        if isinstance(expr, DeclRef):
+            return expr.name in self._ctx.atomic_scalars
+        if isinstance(expr, ArraySubscript) or (isinstance(expr, UnaryOp) and expr.op == "*"):
+            return _root_name(expr) in self._ctx.atomics
         return False
 
-    def _translate_unary_operator(self, expr: CUDAExpressionNode) -> str:
-        operand = self._translate_expression(getattr(expr, 'operand', None))
-        operator = getattr(expr, 'operator', '')
-        if not operator:
-            return operand
+    # ---------------------------------------------------------------- calls
 
-        if operator in ["++", "--"]:
-            return f"{operator}{operand}"
-        return f"{operator}({operand})"
+    def _call(self, call: Call) -> str:
+        name = call.callee
+        args = call.args
 
-    def _translate_call_expr(self, expr: CUDAExpressionNode) -> str:
-        func_name = getattr(expr, 'function', '') or getattr(expr, 'spelling', '')
-        metal_func_name = self._map_cuda_function_to_metal(func_name)
+        def a(i: int) -> str:
+            return self._expr(args[i])
 
-        args = []
-        if hasattr(expr, 'arguments'):
-            for arg in expr.arguments:
-                args.append(self._translate_expression(arg))
+        if name in self._device_functions:
+            self._record_param_spaces(call)
+            values = [self._expr(x) for x in args]
+            values += [_ident(n) for n in self._implicit.get(name, [])]
+            return f"{name}({', '.join(values)})"
+        if name in ATOMIC_RMW:
+            return f"{ATOMIC_RMW[name]}({self._address_operand(args[0])}, {a(1)}, {RELAXED})"
+        if name == "atomicCAS":
+            space = self._address_space(args[0]) or "device"
+            atomic = self._ctx.atomics[_root_name(args[0])]
+            value = {"atomic_int": "int", "atomic_uint": "uint"}[atomic]
+            self._add_cas_helper(space, atomic, value)
+            return f"cudam_atomicCAS({self._address_operand(args[0])}, {a(1)}, {a(2)})"
+        if name == "__syncthreads":
+            # CUDA orders both shared and global memory accesses of the block.
+            return "threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)"
+        if name == "__syncwarp":
+            return "simdgroup_barrier(mem_flags::mem_threadgroup)"
+        if name in ("__threadfence", "__threadfence_block"):
+            if self.metal_version < (3, 2):
+                self._unsupported(call, f"{name} needs Metal 3.2 (atomic_thread_fence); "
+                                        f"use --metal-version 3.2")
+            if name == "__threadfence":
+                return ("atomic_thread_fence(mem_flags::mem_device, "
+                        "memory_order_seq_cst, thread_scope_device)")
+            return ("atomic_thread_fence(mem_flags::mem_threadgroup, "
+                    "memory_order_seq_cst, thread_scope_threadgroup)")
+        if name in SHUFFLES:
+            values = args[1:] if name.endswith("_sync") else args
+            if len(values) > 2 and not _is_literal(values[2], "32"):
+                self._unsupported(call, f"{name} with a width other than 32")
+            return f"{SHUFFLES[name]}({self._expr(values[0])}, ushort({self._expr(values[1])}))"
+        if name in ("__ballot_sync", "__ballot"):
+            pred = self._expr(args[-1])
+            return f"uint(static_cast<simd_vote::vote_t>(simd_ballot(bool({pred}))))"
+        if name in ("__all_sync", "__all"):
+            return f"int(simd_all(bool({self._expr(args[-1])})))"
+        if name in ("__any_sync", "__any"):
+            return f"int(simd_any(bool({self._expr(args[-1])})))"
+        if name == "__activemask":
+            return "uint(static_cast<simd_vote::vote_t>(simd_active_threads_mask()))"
+        if name in FAST_MATH:
+            return f"{FAST_MATH[name]}({', '.join(self._expr(x) for x in args)})"
+        if name in SIMPLE_RENAMES:
+            return f"{SIMPLE_RENAMES[name]}({', '.join(self._expr(x) for x in args)})"
+        if name in ("__popc", "__popcll"):
+            return f"int(popcount({a(0)}))"
+        if name == "__ffs":
+            self._helpers["ffs"] = (
+                "inline int cudam_ffs(int x)\n{\n"
+                "    // CUDA __ffs: 1-based index of the lowest set bit, 0 if none.\n"
+                "    return x == 0 ? 0 : int(ctz(x)) + 1;\n}"
+            )
+            return f"cudam_ffs({a(0)})"
+        if name in ("__mul24", "__umul24"):
+            return f"({a(0)} * {a(1)})"
+        if name == "__float2int_rn":
+            return f"int(rint({a(0)}))"
+        if name == "__float2int_rz":
+            return f"int({a(0)})"
+        if name == "__int2float_rn":
+            return f"float({a(0)})"
+        if name == "__ldg":
+            return f"*({a(0)})"
+        if name == "sincosf":
+            if not all(isinstance(x, UnaryOp) and x.op == "&" for x in args[1:]):
+                self._unsupported(call, "sincosf with pointer arguments that are not &variable")
+            return f"({self._expr(args[1].operand)} = sincos({a(0)}, {self._expr(args[2].operand)}))"
+        if name == "printf":
+            self._warn(f"line {call.location.line}: printf removed (not available in Metal shaders)")
+            return "(void)0 /* printf removed */"
+        if name.startswith("make_"):
+            vector = name[len("make_"):]
+            if is_vector_type(vector):
+                return f"{map_cuda_type_to_metal(vector)}({', '.join(self._expr(x) for x in args)})"
+        base = name[:-1] if name.endswith("f") and name[:-1] in MATH_FUNCTIONS else name
+        if base in MATH_FUNCTIONS:
+            return f"{base}({', '.join(self._expr(x) for x in args)})"
+        stripped = name[:-1] if name.endswith("f") else name
+        if stripped in MATH_WITHOUT_METAL_EQUIVALENT or name in MATH_WITHOUT_METAL_EQUIVALENT:
+            self._unsupported(call, f"{name}: no equivalent in the Metal standard library")
+        if any(isinstance(d, StructDecl) and d.name == name for d in self._tu.declarations):
+            return f"{name}{{{', '.join(self._expr(x) for x in args)}}}"
+        self._unsupported(call, f"call to '{name}', which has no Metal translation")
 
-        if metal_func_name.startswith("atomic_") and metal_func_name.endswith("_explicit"):
-            args.append("memory_order_relaxed")
-            self.used_features.add("atomic")
+    def _address_operand(self, expr: CUDAExpressionNode) -> str:
+        if isinstance(expr, UnaryOp) and expr.op == "&":
+            return self._address_of(expr.operand)
+        return self._expr(expr)
 
-        return f"{metal_func_name}({', '.join(args)})"
-
-    def _translate_decl_ref_expr(self, expr: CUDAExpressionNode) -> str:
-        if hasattr(expr, 'spelling'):
-            spelling = expr.spelling
-            thread_idx_map = {
-                "threadIdx.x": "thread_position_in_threadgroup.x",
-                "threadIdx.y": "thread_position_in_threadgroup.y",
-                "threadIdx.z": "thread_position_in_threadgroup.z",
-                "blockIdx.x": "threadgroup_position_in_grid.x",
-                "blockIdx.y": "threadgroup_position_in_grid.y",
-                "blockIdx.z": "threadgroup_position_in_grid.z",
-                "blockDim.x": "threadgroup_size.x",
-                "blockDim.y": "threadgroup_size.y",
-                "blockDim.z": "threadgroup_size.z",
-                "gridDim.x": "gridDim.x",
-                "gridDim.y": "gridDim.y",
-                "gridDim.z": "gridDim.z",
-                "warpSize": "32"
-            }
-            if spelling in thread_idx_map:
-                return thread_idx_map[spelling]
-            return spelling
-        return "/* Unknown reference */"
-
-    def _translate_array_subscript(self, expr: CUDAExpressionNode) -> str:
-        base = self._translate_expression(getattr(expr, 'base', None))
-        index = self._translate_expression(getattr(expr, 'index', None))
-        return f"{base}[{index}]"
-
-    def _translate_member_expr(self, expr: CUDAExpressionNode) -> str:
-        base = self._translate_expression(getattr(expr, 'base', None))
-        member = getattr(expr, 'member', '')
-        operator_str = "->" if getattr(expr, 'is_arrow', False) else "."
-        return f"{base}{operator_str}{member}"
-
-    def _map_cuda_function_to_metal(self, func_name: str) -> str:
-        cuda_to_metal_func = {
-            "__sinf": "sin",
-            "__cosf": "cos",
-            "__tanf": "tan",
-            "__asinf": "asin",
-            "__acosf": "acos",
-            "__atanf": "atan",
-            "__expf": "exp",
-            "__exp2f": "exp2",
-            "__logf": "log",
-            "__log2f": "log2",
-            "__log10f": "log10",
-            "__powf": "pow",
-            "__sqrtf": "sqrt",
-            "__rsqrtf": "rsqrt",
-            "__fabsf": "fabs",
-            "__floorf": "floor",
-            "__ceilf": "ceil",
-            "__truncf": "trunc",
-            "__roundf": "round",
-            "__fminf": "fmin",
-            "__fmaxf": "fmax",
-            "__fmodf": "fmod",
-
-            "sinf": "metal::fast::sin",
-            "cosf": "metal::fast::cos",
-            "tanf": "metal::fast::tan",
-            "expf": "metal::fast::exp",
-            "logf": "metal::fast::log",
-            "sqrtf": "metal::fast::sqrt",
-
-            "__syncthreads": "threadgroup_barrier(mem_flags::mem_threadgroup)",
-            "__threadfence": "threadgroup_barrier(mem_flags::mem_device)",
-            "__threadfence_block": "threadgroup_barrier(mem_flags::mem_threadgroup)",
-
-            "atomicAdd": "atomic_fetch_add_explicit",
-            "atomicSub": "atomic_fetch_sub_explicit",
-            "atomicExch": "atomic_exchange_explicit",
-            "atomicMin": "atomic_fetch_min_explicit",
-            "atomicMax": "atomic_fetch_max_explicit",
-            "atomicAnd": "atomic_fetch_and_explicit",
-            "atomicOr": "atomic_fetch_or_explicit",
-            "atomicXor": "atomic_fetch_xor_explicit",
-            "atomicCAS": "atomic_compare_exchange_weak_explicit",
-
-            "__ballot": "simd_ballot",
-            "__all": "simd_all",
-            "__any": "simd_any",
-            "__shfl": "simd_shuffle",
-            "__shfl_up": "simd_shuffle_up",
-            "__shfl_down": "simd_shuffle_down",
-            "__shfl_xor": "simd_shuffle_xor",
-
-            "__popc": "popcount",
-            "__clz": "clz",
-            "__ffs": "ctz",
-
-            "make_float2": "float2",
-            "make_float3": "float3",
-            "make_float4": "float4",
-            "make_int2": "int2",
-            "make_int3": "int3",
-            "make_int4": "int4",
-            "make_uint2": "uint2",
-            "make_uint3": "uint3",
-            "make_uint4": "uint4"
-        }
-        if func_name in cuda_to_metal_func:
-            mapped_func = cuda_to_metal_func[func_name]
-            if "atomic_" in mapped_func:
-                self.used_features.add("atomic")
-            elif "simd_" in mapped_func:
-                self.used_features.add("simd")
-            elif "threadgroup_barrier" in mapped_func:
-                self.used_features.add("barrier")
-            elif "metal::fast::" in mapped_func:
-                self.used_features.add("fast_math")
-            return mapped_func
-
-        if func_name and not func_name.startswith(("__", "cuda", "CU")):
-            logger.warning(f"Unknown CUDA function '{func_name}' - keeping original name")
-        return func_name
-
-    def _is_device_function(self, node: CUDANode) -> bool:
-        return (hasattr(node, 'is_device') and node.is_device
-                and not hasattr(node, 'is_kernel'))
-
-    def _is_constant_memory(self, node: CUDANode) -> bool:
-        return (hasattr(node, 'qualifiers')
-                and CUDAQualifier.CONST in node.qualifiers)
-
-    def _translate_device_function(self, node: CUDANode) -> str:
-        func_name = getattr(node, 'name', 'device_func')
-        return_type = map_cuda_type_to_metal(
-            getattr(node, 'return_type', 'void')
+    def _add_cas_helper(self, space: str, atomic: str, value: str):
+        key = f"cas_{space}_{atomic}"
+        self._helpers[key] = (
+            f"inline {value} cudam_atomicCAS({space} {atomic}* address, {value} compare, {value} value)\n"
+            "{\n"
+            "    // CUDA atomicCAS is a strong compare-and-swap that returns the old value.\n"
+            "    // The weak Metal version may fail spuriously, so retry until the value\n"
+            "    // really differs from `compare`.\n"
+            f"    {value} expected = compare;\n"
+            "    while (!atomic_compare_exchange_weak_explicit(address, &expected, value,\n"
+            f"                                                   {RELAXED}, {RELAXED})) {{\n"
+            "        if (expected != compare) {\n"
+            "            break;\n"
+            "        }\n"
+            "    }\n"
+            "    return expected;\n"
+            "}"
         )
 
-        signature = f"device {return_type} {func_name}("
-        params = []
-        for param in getattr(node, 'parameters', []):
-            params.append(self._translate_device_function_parameter(param))
-        if params:
-            signature += ", ".join(params)
-        signature += ")"
+    def _record_param_spaces(self, call: Call):
+        callee = self._device_functions[call.callee]
+        spaces = self._param_spaces.setdefault(call.callee, {})
+        for index, (param, arg) in enumerate(zip(callee.parameters, call.args)):
+            if not param.param_type.is_pointer:
+                continue
+            space = self._address_space(arg) or "device"
+            previous = spaces.get(index)
+            if previous and previous != space:
+                self._unsupported(
+                    call, f"'{call.callee}' is called with {previous} and {space} pointers "
+                          f"for parameter '{param.name}'; Metal needs one address space"
+                )
+            spaces[index] = space
 
-        body = []
-        for stmt in getattr(node, 'body', []):
-            body.append(self._translate_statement(stmt))
+    # -------------------------------------------------------------- helpers
 
-        return f"{signature} {{\n    " + "\n    ".join(body) + "\n}}"
+    def _address_space(self, expr: Optional[CUDAExpressionNode]) -> Optional[str]:
+        """Address space of the memory a pointer-valued expression points to."""
+        if expr is None:
+            return None
+        if isinstance(expr, DeclRef):
+            return self._ctx.spaces.get(expr.name, "thread") if self._ctx else None
+        if isinstance(expr, (Paren,)):
+            return self._address_space(expr.inner)
+        if isinstance(expr, Cast):
+            return self._address_space(expr.operand)
+        if isinstance(expr, UnaryOp) and expr.op == "&":
+            root = _root_name(expr.operand)
+            return self._ctx.spaces.get(root, "thread") if (self._ctx and root) else "thread"
+        if isinstance(expr, BinaryOp) and expr.op in ("+", "-"):
+            return self._address_space(expr.lhs) or self._address_space(expr.rhs)
+        if isinstance(expr, Conditional):
+            return self._address_space(expr.if_true)
+        if isinstance(expr, ArraySubscript):
+            return self._address_space(expr.base)
+        if isinstance(expr, MemberAccess):
+            return "device"
+        return None
 
-    def _translate_device_function_parameter(self, param: CUDAParameter) -> str:
-        metal_type = map_cuda_type_to_metal(param.param_type)
-        if param.is_pointer:
-            addr_space = "device "
-            if CUDAQualifier.CONST in param.qualifiers:
-                addr_space = "constant "
-            return f"{addr_space}{metal_type}* {param.name}"
+    def _declarator(self, ctype: CUDAType, name: str, base: Optional[str] = None,
+                    space: Optional[str] = None) -> str:
+        base = base or self._metal_type(ctype.name)
+        text = base
+        if ctype.is_pointer:
+            const = "const " if ctype.is_const else ""
+            text = f"{space + ' ' if space else ''}{const}{base}{'*' * ctype.pointer_depth}"
+        if name:
+            text += " " + _ident(name)
+        for size in ctype.array_sizes:
+            text += f"[{'' if size is None else size}]"
+        return text
+
+    def _metal_type(self, name: str) -> str:
+        return map_cuda_type_to_metal(name)
+
+    def _check_type(self, ctype: CUDAType, node: CUDANode):
+        if ctype.name in LOSSY_TYPES:
+            self._warn(f"line {node.location.line}: {ctype.name} becomes float "
+                       f"(Metal has no double precision); host buffers must hold floats")
+        if ctype.is_pointer and ctype.name in DIFFERENT_LAYOUT_TYPES:
+            self._warn(f"line {node.location.line}: {ctype.name} buffers are 16-byte aligned "
+                       f"per element in Metal; repack the host data")
+
+    def _used_structs(self, tu: TranslationUnit) -> List[StructDecl]:
+        structs = {d.name: d for d in tu.declarations if isinstance(d, StructDecl)}
+        used: Set[str] = set()
+
+        def visit(type_name: str):
+            if type_name in structs and type_name not in used:
+                used.add(type_name)
+                for f in structs[type_name].fields:
+                    visit(f.field_type.name)
+
+        for decl in tu.declarations:
+            if isinstance(decl, (FunctionNode, VariableDecl)):
+                for node in decl.traverse():
+                    for ctype in _types_of(node):
+                        visit(ctype.name)
+        return [s for s in structs.values() if s.name in used]
+
+    def _translate_struct(self, struct: StructDecl) -> str:
+        lines = [f"struct {struct.name}", "{"]
+        for f in struct.fields:
+            if f.field_type.is_pointer:
+                self._warn(f"line {f.location.line}: pointer field '{struct.name}.{f.name}' "
+                           f"assumed to point to device memory")
+            lines.append(INDENT + self._declarator(f.field_type, f.name, space="device") + ";")
+        return "\n".join(lines + ["};"])
+
+    def _warn(self, message: str):
+        if message not in self.warnings:
+            self.warnings.append(message)
+            logger.warning(message)
+
+    def _unsupported(self, node: CUDANode, what: str):
+        line = getattr(getattr(node, "location", None), "line", 0)
+        where = f"line {line}: " if line else ""
+        raise CudaNotSupportedError(f"{where}{what}", cuda_feature=what)
+
+
+# ----------------------------------------------------------------------------
+
+def _ident(name: str) -> str:
+    return f"{name}_" if name in METAL_RESERVED else name
+
+
+def _basename(path: str) -> str:
+    return path.replace("\\", "/").rsplit("/", 1)[-1]
+
+
+def _root_name(expr: CUDAExpressionNode) -> Optional[str]:
+    """Variable at the root of an lvalue / pointer expression (``&a[i+1]`` → ``a``)."""
+    while True:
+        if isinstance(expr, DeclRef):
+            return expr.name
+        if isinstance(expr, (ArraySubscript,)):
+            expr = expr.base
+        elif isinstance(expr, UnaryOp) and expr.op in ("&", "*"):
+            expr = expr.operand
+        elif isinstance(expr, Paren):
+            expr = expr.inner
+        elif isinstance(expr, Cast):
+            expr = expr.operand
+        elif isinstance(expr, BinaryOp) and expr.op in ("+", "-"):
+            expr = expr.lhs
         else:
-            return f"{metal_type} {param.name}"
+            return None
 
-    def _translate_constant_memory(self, node: CUDANode) -> str:
-        var_type = map_cuda_type_to_metal(getattr(node, 'var_type', 'float'))
-        var_name = getattr(node, 'name', 'const_var')
-        if getattr(node, 'is_pointer', False):
-            return f"constant {var_type}* {var_name};"
-        else:
-            return f"constant {var_type} {var_name};"
 
-    def _collect_required_features(self, root: CUDANode) -> None:
-        for node in root.traverse():
-            if isinstance(node, CUDASharedMemory):
-                self.used_features.add("threadgroup_memory")
-            if isinstance(node, CUDABarrier):
-                self.used_features.add("barrier")
-            if (isinstance(node, CUDAExpressionNode)
-                    and hasattr(node, 'function')
-                    and node.function
-                    and node.function.startswith("atomic")):
-                self.used_features.add("atomic")
-            if (isinstance(node, CUDAExpressionNode)
-                    and hasattr(node, 'function')
-                    and node.function
-                    and node.function.startswith(("__shfl", "__ballot", "__all", "__any"))):
-                self.used_features.add("simd")
+def _is_literal(expr: CUDAExpressionNode, text: str) -> bool:
+    return isinstance(expr, Literal) and expr.text == text
 
-    def _generate_metal_headers(self) -> str:
-        headers = [
-            "#include <metal_stdlib>",
-            "using namespace metal;"
-        ]
-        if "atomic" in self.used_features:
-            headers.insert(1, "#include <metal_atomic>")
-            self.required_headers.add("metal_atomic")
-        if "simd" in self.used_features:
-            headers.insert(1, "#include <metal_simdgroup>")
-            self.required_headers.add("metal_simdgroup")
-        if "fast_math" in self.used_features:
-            headers.insert(1, "#include <metal_math>")
-            self.required_headers.add("metal_math")
 
-        if "barrier" in self.used_features:
-            headers.append("\n// Memory flags for barriers")
-            headers.append("typedef enum {")
-            headers.append("    mem_none        = 0,")
-            headers.append("    mem_device      = 1,")
-            headers.append("    mem_threadgroup = 2,")
-            headers.append("    mem_texture     = 4")
-            headers.append("} mem_flags;")
+def _types_of(node: CUDANode) -> List[CUDAType]:
+    if isinstance(node, VariableDecl):
+        return [node.var_type]
+    if isinstance(node, FunctionNode):
+        return [node.return_type] + [p.param_type for p in node.parameters]
+    if isinstance(node, Cast):
+        return [node.target]
+    if isinstance(node, SizeOf) and node.target is not None:
+        return [node.target]
+    return []
 
-        if self.metal_target_version:
-            major, minor = map(int, self.metal_target_version.split("."))
-            version_check = major * 10000 + minor * 100
-            headers.insert(0, f"#if __METAL_VERSION__ >= {version_check}")
-            headers.append(f"#endif // __METAL_VERSION__ >= {version_check}")
-        return "\n".join(headers)
 
-    def _generate_utility_functions(self) -> str:
-        utilities = []
-        if "atomic" in self.used_features:
-            utilities.append(self._generate_atomic_utilities())
-        if "simd" in self.used_features:
-            utilities.append(self._generate_simd_utilities())
-        if "threadgroup_memory" in self.used_features:
-            utilities.append(self._generate_shared_memory_utilities())
-
-        if utilities:
-            return "\n\n// Utility functions for CUDA compatibility\n" + "\n\n".join(utilities)
-        return ""
-
-    def _generate_atomic_utilities(self) -> str:
-        return """// Atomic operation wrappers for CUDA compatibility
-template<typename T>
-T atomicAdd(device atomic<T>* address, T val) {
-    return atomic_fetch_add_explicit(address, val, memory_order_relaxed);
-}
-
-template<typename T>
-T atomicExch(device atomic<T>* address, T val) {
-    return atomic_exchange_explicit(address, val, memory_order_relaxed);
-}
-
-template<typename T>
-T atomicMin(device atomic<T>* address, T val) {
-    return atomic_fetch_min_explicit(address, val, memory_order_relaxed);
-}
-
-template<typename T>
-T atomicMax(device atomic<T>* address, T val) {
-    return atomic_fetch_max_explicit(address, val, memory_order_relaxed);
-}
-
-template<typename T>
-T atomicAnd(device atomic<T>* address, T val) {
-    return atomic_fetch_and_explicit(address, val, memory_order_relaxed);
-}
-
-template<typename T>
-T atomicOr(device atomic<T>* address, T val) {
-    return atomic_fetch_or_explicit(address, val, memory_order_relaxed);
-}
-
-template<typename T>
-T atomicXor(device atomic<T>* address, T val) {
-    return atomic_fetch_xor_explicit(address, val, memory_order_relaxed);
-}
-
-template<typename T>
-T atomicCAS(device atomic<T>* address, T compare, T val) {
-    T expected = compare;
-    atomic_compare_exchange_weak_explicit(address, &expected, val, memory_order_relaxed, memory_order_relaxed);
-    return expected;
-}"""
-
-    def _generate_simd_utilities(self) -> str:
-        return """// SIMD utility stubs for warp-level operations
-inline uint simd_ballot(bool predicate) {
-    // Implementation placeholder
-    return predicate ? 0xFFFFFFFF : 0;
-}
-inline bool simd_all(bool predicate) {
-    // Implementation placeholder
-    return predicate;
-}
-inline bool simd_any(bool predicate) {
-    // Implementation placeholder
-    return predicate;
-}
-inline uint simd_shuffle(uint value, uint lane) {
-    // Implementation placeholder
-    return value;
-}
-inline uint simd_shuffle_up(uint value, uint delta) {
-    // Implementation placeholder
-    return value;
-}
-inline uint simd_shuffle_down(uint value, uint delta) {
-    // Implementation placeholder
-    return value;
-}
-inline uint simd_shuffle_xor(uint value, uint mask) {
-    // Implementation placeholder
-    return value;
-}"""
-
-    def _generate_shared_memory_utilities(self) -> str:
-        return """// Shared memory utility stubs
-// Additional logic can be added here if needed
-"""
-
-    def _optimize_kernel_body(self, body: str, kernel: CUDAKernel) -> str:
-        # Placeholder for body optimization
-        return body
-
-    def _validate_metal_code(self, metal_code: str) -> None:
-        # Placeholder for final code checks
-        pass
+__all__ = [
+    "Binding", "KernelInfo", "KernelTranslator", "ThreadgroupBinding",
+    "TranslationResult", "CudaTranslationError", "CudaNotSupportedError",
+]
