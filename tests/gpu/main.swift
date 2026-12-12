@@ -132,8 +132,11 @@ do {
     run { claimSlot.encode($0, grid: size(8), block: size(128), slots: slots, owner: owner, n: 1000) }
     let winners: [Int32] = read(slots)
     expect("claimSlot (winners)", winners.map { $0 % 16 }, (0..<16).map { Int32($0) })
-    expect("claimSlot (previous values)", read(owner),
-           (0..<1000).map { winners[$0 % 16] == Int32($0) ? Int32(-1) : winners[$0 % 16] })
+    let wantOwner: [Int32] = (0..<1000).map { (i: Int) -> Int32 in
+        let winner = winners[i % 16]
+        return winner == Int32(i) ? -1 : winner
+    }
+    expect("claimSlot (previous values)", read(owner), wantOwner)
 }
 
 // ---- polynomial.cu ----
@@ -179,12 +182,16 @@ do {
     let flags = buffer([Int32](repeating: 99, count: n))
     let misc = try MiscKernel(device: device, library: library)
     run { misc.encode($0, grid: size(2), block: size(64), points: points, flags: flags, n: Int32(n)) }
-    expect("misc (switch, __ffs)", read(flags), (0..<n).map { kind -> Int32 in
-        kind == 0 ? -1 : kind <= 2 ? 1 : Int32(kind.trailingZeroBitCount + 1)
-    })
+    let wantFlags: [Int32] = (0..<n).map { (kind: Int) -> Int32 in
+        if kind == 0 { return -1 }
+        if kind <= 2 { return 1 }
+        return Int32(kind.trailingZeroBitCount + 1)
+    }
+    expect("misc (switch, __ffs)", read(flags), wantFlags)
     let got: [SIMD4<Float>] = read(points)
-    expectClose("misc (float4)", got.flatMap { [$0.x, $0.y, $0.z, $0.w] },
-                (0..<n).flatMap { [Float(0.6), 0.8, 0, Float($0)] }, tolerance: 1e-5)
+    let gotFlat: [Float] = got.flatMap { (p: SIMD4<Float>) -> [Float] in [p.x, p.y, p.z, p.w] }
+    let wantFlat: [Float] = (0..<n).flatMap { (i: Int) -> [Float] in [0.6, 0.8, 0, Float(i)] }
+    expectClose("misc (float4)", gotFlat, wantFlat, tolerance: 1e-5)
 }
 
 // ---- warp.cu ----
@@ -200,7 +207,10 @@ do {
         let input = (0..<n).map { Float($0 + 1) }
         let sums = buffer([Float](repeating: untouched, count: n / 32))
         run { warpSums.encode($0, grid: size(2), block: size(64), in: buffer(input), out: sums) }
-        expect("warpSums", read(sums), (0..<n / 32).map { warp in input[warp * 32..<(warp + 1) * 32].reduce(0, +) })
+        let wantSums: [Float] = (0..<n / 32).map { (warp: Int) -> Float in
+            input[(warp * 32)..<(warp * 32 + 32)].reduce(0, +)
+        }
+        expect("warpSums", read(sums), wantSums)
 
         let negative = buffer([Float](repeating: -1, count: 64))
         let ballot = buffer([Float](repeating: untouched, count: 2))
@@ -210,8 +220,10 @@ do {
         let lanes = (0..<n).map { Int32($0) }
         let down = buffer([Int32](repeating: -1, count: n)), up = buffer([Int32](repeating: -1, count: n))
         run { shiftLanes.encode($0, grid: size(2), block: size(64), in: buffer(lanes), down: down, up: up) }
-        expect("shiftLanes (down)", read(down), (0..<n).map { Int32($0 % 32 + 3 < 32 ? $0 + 3 : $0) })
-        expect("shiftLanes (up)", read(up), (0..<n).map { Int32($0 % 32 >= 5 ? $0 - 5 : $0) })
+        let wantDown: [Int32] = lanes.map { (i: Int32) -> Int32 in i % 32 < 29 ? i + 3 : i }
+        let wantUp: [Int32] = lanes.map { (i: Int32) -> Int32 in i % 32 >= 5 ? i - 5 : i }
+        expect("shiftLanes (down)", read(down), wantDown)
+        expect("shiftLanes (up)", read(up), wantUp)
     }
 }
 
@@ -222,8 +234,12 @@ do {
     let out = buffer([Float](repeating: untouched, count: n))
     let kernel = try ShadeKernel(device: device, library: library)
     run { kernel.encode($0, grid: size(5), block: size(64), xs: buffer(xs), out: out, n: Int32(n)) }
-    expectClose("shade (names clashing with metal::)", read(out),
-                xs.map { min(max($0, 0), 1) * 10 + min(max(exp(-$0), 0), 1) }, tolerance: 1e-4)
+    let want: [Float] = xs.map { (x: Float) -> Float in
+        let lit: Float = min(max(x, 0), 1) * 10
+        let fade: Float = min(exp(-x), 1)
+        return lit + fade
+    }
+    expectClose("shade (names clashing with metal::)", read(out), want, tolerance: 1e-4)
 }
 
 print("\(checks - failures)/\(checks) checks passed")
