@@ -215,7 +215,7 @@ do {
         let negative = buffer([Float](repeating: -1, count: 64))
         let ballot = buffer([Float](repeating: untouched, count: 2))
         run { warpSums.encode($0, grid: size(1), block: size(64), in: negative, out: ballot) }
-        expect("warpSums (empty ballot)", read(ballot), [-1, -32])
+        expect("warpSums (empty ballot)", read(ballot), [-1, -32] as [Float])
 
         let lanes = (0..<n).map { Int32($0) }
         let down = buffer([Int32](repeating: -1, count: n)), up = buffer([Int32](repeating: -1, count: n))

@@ -116,8 +116,10 @@ and the Swift side launches it with
 - **3-component vectors** (`float3`, ...) are 16 bytes in Metal and 12 in CUDA;
   CUDAM warns when buffer layouts differ.
 - Not supported yet (CUDAM stops and says so): templates, cuDNN / cuBLAS,
-  textures, dynamic parallelism, `atomicInc/Dec`, `cbrtf`, `erff` and other
+  overloaded functions, textures, dynamic parallelism, `atomicInc/Dec`, `cbrtf`, `erff` and other
   math functions Metal lacks, `__device__` global variables, function pointers.
+- Warp code assumes 32 threads per warp: check that your GPU's
+  `threadExecutionWidth` is 32.
 - `printf` is removed (with a warning) and `assert` is compiled out, as in a
   release CUDA build.
 
@@ -131,7 +133,9 @@ pytest
 `tests/kernels/` holds real CUDA kernels. Every generated `.metal` file is
 compiled as C++ by libclang against a stub of the Metal API
 (`tests/msl_check.py`), which catches malformed code and wrong calls on any OS.
-On macOS, CI also compiles the output with Apple's Metal compiler.
+On macOS, CI also compiles the output with Apple's Metal and Swift compilers,
+runs every test kernel on the runner's GPU through the generated launchers and
+compares the results with a CPU reference (`tests/gpu/main.swift`).
 
 Layout:
 
@@ -150,8 +154,7 @@ legacy/         earlier modules (cuDNN mapper, ObjC generator, optimizers,
 1. Translate host code (`cudaMalloc`/`cudaMemcpy`/launches) into Swift.
 2. Templates.
 3. cuDNN → Metal Performance Shaders (see `legacy/translator/cudnn_mapper.py`).
-4. Run the translated kernels on Apple silicon in CI and compare with
-   reference results.
+4. Compare results and performance with the same kernels on NVIDIA hardware.
 
 ## Contributing
 
