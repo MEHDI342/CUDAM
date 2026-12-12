@@ -66,7 +66,7 @@ def test_histogram_atomics():
 
 def test_warp_intrinsics():
     source = translate("warp.cu").metal_source
-    assert "v += simd_shuffle_down(v, ushort(offset));" in source
+    assert "v += cudam_shfl_down(v, uint(offset), cudam_lane, warpSize);" in source
     assert "uint warpSize [[threads_per_simdgroup]]" in source
     assert "0xffffffff" not in source
 
@@ -77,11 +77,19 @@ def test_constant_memory_and_device_functions():
     assert "constant float bias = 0.5f;" in source
     assert "inline float horner(float x, int degree, constant float* coeffs)" in source
     assert "constant float* coeffs [[buffer(4)]]" in source
-    assert "constant Params& p [[buffer(2)]]" in source
+    assert "constant ::Params& p [[buffer(2)]]" in source
     assert "struct Params" in source
     assert "fast::exp(-x)" in source and "fmin(fmax(x, 0.0f), 1.0f)" in source
+    assert "+ ::bias" in source  # not metal::bias
     symbol = result.kernels[0].bindings[-1]
     assert (symbol.name, symbol.kind) == ("coeffs", "symbol")
+
+
+def test_names_that_clash_with_the_metal_library():
+    source = translate("name_clashes.cu").metal_source
+    assert "::dot(" in source and "::clamp(" in source and "::saturate(" in source
+    assert "float exp = metal::exp(" in source
+    assert "metal::saturate(" in source  # __saturatef, not the user's saturate()
 
 
 def test_tiled_matmul_and_misc():

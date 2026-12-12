@@ -9,6 +9,10 @@ Design rules:
 * CUDA built-in variables become kernel parameters with the same names
   (``uint3 threadIdx [[thread_position_in_threadgroup]]`` ...), so index
   arithmetic is emitted unchanged.
+* ``using namespace metal`` brings in hundreds of names (``bias``, ``dot``,
+  ``clamp``, ``ray``...). File-scope names of the CUDA source are therefore
+  referenced as ``::name``, and library functions as ``metal::name`` when the
+  source declares the same name.
 * The translation also returns a description of every kernel's bindings,
   which the Swift generator uses to write the launch code.
 """
@@ -44,6 +48,8 @@ BUILTIN_VARIABLES: Dict[str, Tuple[str, str]] = {
     "blockDim": ("uint3", "threads_per_threadgroup"),
     "gridDim": ("uint3", "threadgroups_per_grid"),
     "warpSize": ("uint", "threads_per_simdgroup"),
+    # Not a CUDA name: position in the warp, needed by __shfl_up / __shfl_down.
+    "cudam_lane": ("uint", "thread_index_in_simdgroup"),
 }
 
 # Identifiers that are keywords or type names in MSL but legal in CUDA.
@@ -92,11 +98,13 @@ COMPOUND_TO_ATOMIC = {
     "&=": "atomic_fetch_and_explicit", "|=": "atomic_fetch_or_explicit",
     "^=": "atomic_fetch_xor_explicit",
 }
-SHUFFLES = {
-    "__shfl_sync": "simd_shuffle", "__shfl_up_sync": "simd_shuffle_up",
-    "__shfl_down_sync": "simd_shuffle_down", "__shfl_xor_sync": "simd_shuffle_xor",
-    "__shfl": "simd_shuffle", "__shfl_up": "simd_shuffle_up",
-    "__shfl_down": "simd_shuffle_down", "__shfl_xor": "simd_shuffle_xor",
+SHUFFLES = {"__shfl", "__shfl_up", "__shfl_down", "__shfl_xor"}
+SHUFFLES |= {f"{name}_sync" for name in SHUFFLES}
+# CUDA gives a thread its own value back when the source lane is outside the
+# warp; simd_shuffle_up/down leave that case undefined.
+DIRECTIONAL_SHUFFLES = {
+    "__shfl_up": ("up", "lane >= delta ? lane - delta : lane"),
+    "__shfl_down": ("down", "lane + delta < width ? lane + delta : lane"),
 }
 RELAXED = "memory_order_relaxed"
 
@@ -161,6 +169,8 @@ class _FunctionContext:
     atomic_scalars: Set[str] = field(default_factory=set)
     builtins: Set[str] = field(default_factory=set)
     symbols: List[VariableDecl] = field(default_factory=list)
+    # parameters and local variables
+    locals: Set[str] = field(default_factory=set)
 
 
 class KernelTranslator:
@@ -180,6 +190,8 @@ class KernelTranslator:
         self._tu: Optional[TranslationUnit] = None
         self._device_functions: Dict[str, FunctionNode] = {}
         self._constants: Dict[str, VariableDecl] = {}
+        self._structs: Set[str] = set()
+        self._user_names: Set[str] = set()
         # device function name -> {param index: address space}
         self._param_spaces: Dict[str, Dict[int, str]] = {}
         # function name -> built-in variables and __constant__ symbols it
@@ -201,6 +213,13 @@ class KernelTranslator:
             d.name: d for d in tu.declarations
             if isinstance(d, VariableDecl) and d.is_constant
         }
+        self._structs = {d.name for d in tu.declarations if isinstance(d, StructDecl)}
+        self._user_names = _declared_names(tu)
+        seen: Set[str] = set()
+        for function in functions:
+            if function.name in seen:
+                self._unsupported(function, f"overloaded function '{function.name}'")
+            seen.add(function.name)
         self._implicit = self._implicit_inputs(functions)
 
         # Kernels first: their call sites tell us the address space of the
@@ -264,11 +283,11 @@ class KernelTranslator:
                 const = "const " if ptype.is_const and param.name not in ctx.atomics else ""
                 params.append(f"device {const}{base}* {name} [[buffer({index})]]")
                 ctx.spaces[param.name] = "device"
-                info.bindings.append(Binding(index, name, "buffer", ptype, base))
+                info.bindings.append(Binding(index, name, "buffer", ptype, base.removeprefix("::")))
             else:
                 metal = self._metal_type(ptype.name)
                 params.append(f"constant {metal}& {name} [[buffer({index})]]")
-                info.bindings.append(Binding(index, name, "value", ptype, metal))
+                info.bindings.append(Binding(index, name, "value", ptype, metal.removeprefix("::")))
 
         next_index = len(kernel.parameters)
         for symbol in ctx.symbols:
@@ -279,7 +298,8 @@ class KernelTranslator:
             else:
                 params.append(f"constant {metal}& {name} [[buffer({next_index})]]")
             ctx.spaces[symbol.name] = "constant"
-            info.bindings.append(Binding(next_index, name, "symbol", symbol.var_type, metal))
+            info.bindings.append(
+                Binding(next_index, name, "symbol", symbol.var_type, metal.removeprefix("::")))
             next_index += 1
 
         shared = [n for n in kernel.traverse() if isinstance(n, CUDASharedMemory)]
@@ -354,11 +374,12 @@ class KernelTranslator:
             self._unsupported(function, "device function returning a pointer")
         lines = self._block_lines(function.body, 1)
         self._ctx = None
-        return f"inline {ret} {function.name}({', '.join(params)})\n{{\n" + "\n".join(lines) + "\n}"
+        return f"inline {ret} {_ident(function.name)}({', '.join(params)})\n{{\n" + "\n".join(lines) + "\n}"
 
     def _begin(self, function: FunctionNode, is_kernel: bool) -> _FunctionContext:
         ctx = _FunctionContext(function=function, is_kernel=is_kernel)
         self._ctx = ctx
+        ctx.locals = _local_names(function)
         implicit = self._implicit.get(function.name, [])
         ctx.builtins = {name for name in implicit if name in BUILTIN_VARIABLES}
         ctx.symbols = [self._constants[name] for name in implicit if name in self._constants]
@@ -372,8 +393,7 @@ class KernelTranslator:
         uses: Dict[str, Set[str]] = {}
         calls: Dict[str, Set[str]] = {}
         for function in functions:
-            local_names = {p.name for p in function.parameters}
-            local_names |= {n.name for n in function.traverse() if isinstance(n, VariableDecl)}
+            local_names = _local_names(function)
             direct = set()
             callees = set()
             for node in function.traverse():
@@ -383,6 +403,8 @@ class KernelTranslator:
                         direct.add(node.name)
                 elif isinstance(node, Call) and node.callee in self._device_functions:
                     callees.add(node.callee)
+                elif isinstance(node, Call) and node.callee.removesuffix("_sync") in DIRECTIONAL_SHUFFLES:
+                    direct |= {"cudam_lane", "warpSize"}
             uses[function.name] = direct
             calls[function.name] = callees
         changed = True
@@ -536,7 +558,7 @@ class KernelTranslator:
         if isinstance(expr, DeclRef):
             if self._is_atomic_lvalue(expr):
                 return f"atomic_load_explicit(&{_ident(expr.name)}, {RELAXED})"
-            return _ident(expr.name)
+            return self._reference(expr.name)
         if isinstance(expr, Paren):
             return f"({self._expr(expr.inner)})"
         if isinstance(expr, BinaryOp):
@@ -606,7 +628,7 @@ class KernelTranslator:
         if isinstance(expr, ArraySubscript):
             return f"&{self._expr(expr.base)}[{self._expr(expr.index)}]"
         if isinstance(expr, DeclRef):
-            return f"&{_ident(expr.name)}"
+            return f"&{self._reference(expr.name)}"
         if isinstance(expr, UnaryOp) and expr.op == "*":
             return self._expr(expr.operand)
         text = self._expr(expr)
@@ -634,7 +656,7 @@ class KernelTranslator:
             self._record_param_spaces(call)
             values = [self._expr(x) for x in args]
             values += [_ident(n) for n in self._implicit.get(name, [])]
-            return f"{name}({', '.join(values)})"
+            return f"::{_ident(name)}({', '.join(values)})"
         if name in ATOMIC_RMW:
             return f"{ATOMIC_RMW[name]}({self._address_operand(args[0])}, {a(1)}, {RELAXED})"
         if name == "atomicCAS":
@@ -661,7 +683,20 @@ class KernelTranslator:
             values = args[1:] if name.endswith("_sync") else args
             if len(values) > 2 and not _is_literal(values[2], "32"):
                 self._unsupported(call, f"{name} with a width other than 32")
-            return f"{SHUFFLES[name]}({self._expr(values[0])}, ushort({self._expr(values[1])}))"
+            base = name.removesuffix("_sync")
+            value, index = self._expr(values[0]), self._expr(values[1])
+            if base in DIRECTIONAL_SHUFFLES:
+                direction, source = DIRECTIONAL_SHUFFLES[base]
+                self._helpers[f"shfl_{direction}"] = (
+                    "template <typename T>\n"
+                    f"inline T cudam_shfl_{direction}(T value, uint delta, uint lane, uint width)\n{{\n"
+                    "    // Like CUDA, a thread whose source is outside the warp keeps its own value.\n"
+                    f"    return simd_shuffle(value, ushort({source}));\n}}"
+                )
+                return f"cudam_shfl_{direction}({value}, uint({index}), cudam_lane, warpSize)"
+            if base == "__shfl_xor":
+                return f"simd_shuffle_xor({value}, ushort({index}))"
+            return f"simd_shuffle({value}, ushort(({index}) & 31))"  # CUDA wraps the lane
         if name in ("__ballot_sync", "__ballot"):
             pred = self._expr(args[-1])
             return f"uint(static_cast<simd_vote::vote_t>(simd_ballot(bool({pred}))))"
@@ -672,22 +707,22 @@ class KernelTranslator:
         if name == "__activemask":
             return "uint(static_cast<simd_vote::vote_t>(simd_active_threads_mask()))"
         if name in FAST_MATH:
-            return f"{FAST_MATH[name]}({', '.join(self._expr(x) for x in args)})"
+            return f"{self._library(FAST_MATH[name])}({', '.join(self._expr(x) for x in args)})"
         if name in SIMPLE_RENAMES:
-            return f"{SIMPLE_RENAMES[name]}({', '.join(self._expr(x) for x in args)})"
+            return f"{self._library(SIMPLE_RENAMES[name])}({', '.join(self._expr(x) for x in args)})"
         if name in ("__popc", "__popcll"):
-            return f"int(popcount({a(0)}))"
+            return f"int({self._library('popcount')}({a(0)}))"
         if name == "__ffs":
             self._helpers["ffs"] = (
                 "inline int cudam_ffs(int x)\n{\n"
                 "    // CUDA __ffs: 1-based index of the lowest set bit, 0 if none.\n"
-                "    return x == 0 ? 0 : int(ctz(x)) + 1;\n}"
+                "    return x == 0 ? 0 : int(metal::ctz(x)) + 1;\n}"
             )
             return f"cudam_ffs({a(0)})"
         if name in ("__mul24", "__umul24"):
             return f"({a(0)} * {a(1)})"
         if name == "__float2int_rn":
-            return f"int(rint({a(0)}))"
+            return f"int({self._library('rint')}({a(0)}))"
         if name == "__float2int_rz":
             return f"int({a(0)})"
         if name == "__int2float_rn":
@@ -697,7 +732,7 @@ class KernelTranslator:
         if name == "sincosf":
             if not all(isinstance(x, UnaryOp) and x.op == "&" for x in args[1:]):
                 self._unsupported(call, "sincosf with pointer arguments that are not &variable")
-            return f"({self._expr(args[1].operand)} = sincos({a(0)}, {self._expr(args[2].operand)}))"
+            return f"({self._expr(args[1].operand)} = {self._library('sincos')}({a(0)}, {self._expr(args[2].operand)}))"
         if name == "printf":
             self._warn(f"line {call.location.line}: printf removed (not available in Metal shaders)")
             return "(void)0 /* printf removed */"
@@ -707,12 +742,12 @@ class KernelTranslator:
                 return f"{map_cuda_type_to_metal(vector)}({', '.join(self._expr(x) for x in args)})"
         base = name[:-1] if name.endswith("f") and name[:-1] in MATH_FUNCTIONS else name
         if base in MATH_FUNCTIONS:
-            return f"{base}({', '.join(self._expr(x) for x in args)})"
+            return f"{self._library(base)}({', '.join(self._expr(x) for x in args)})"
         stripped = name[:-1] if name.endswith("f") else name
         if stripped in MATH_WITHOUT_METAL_EQUIVALENT or name in MATH_WITHOUT_METAL_EQUIVALENT:
             self._unsupported(call, f"{name}: no equivalent in the Metal standard library")
         if any(isinstance(d, StructDecl) and d.name == name for d in self._tu.declarations):
-            return f"{name}{{{', '.join(self._expr(x) for x in args)}}}"
+            return f"::{name}{{{', '.join(self._expr(x) for x in args)}}}"
         self._unsupported(call, f"call to '{name}', which has no Metal translation")
 
     def _address_operand(self, expr: CUDAExpressionNode) -> str:
@@ -793,7 +828,19 @@ class KernelTranslator:
         return text
 
     def _metal_type(self, name: str) -> str:
-        return map_cuda_type_to_metal(name)
+        return f"::{name}" if name in self._structs else map_cuda_type_to_metal(name)
+
+    def _reference(self, name: str) -> str:
+        """A variable, qualified when it lives at file scope."""
+        constant = self._constants.get(name)
+        is_local = self._ctx is not None and name in self._ctx.locals
+        if constant is not None and constant.init is not None and not is_local:
+            return f"::{_ident(name)}"
+        return _ident(name)
+
+    def _library(self, name: str) -> str:
+        """A Metal library function, qualified if the CUDA source reuses its name."""
+        return f"metal::{name}" if name.split("::")[0] in self._user_names else name
 
     def _check_type(self, ctype: CUDAType, node: CUDANode):
         if ctype.name in LOSSY_TYPES:
@@ -841,6 +888,20 @@ class KernelTranslator:
 
 
 # ----------------------------------------------------------------------------
+
+def _local_names(function: FunctionNode) -> Set[str]:
+    names = {p.name for p in function.parameters}
+    return names | {n.name for n in function.traverse() if isinstance(n, VariableDecl)}
+
+
+def _declared_names(tu: TranslationUnit) -> Set[str]:
+    names: Set[str] = set()
+    for decl in tu.declarations:
+        names.add(decl.name)
+        if isinstance(decl, FunctionNode):
+            names |= _local_names(decl)
+    return names
+
 
 def _ident(name: str) -> str:
     return f"{name}_" if name in METAL_RESERVED else name

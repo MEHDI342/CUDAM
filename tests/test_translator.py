@@ -73,7 +73,7 @@ def test_fast_intrinsics_map_to_fast_math_and_precise_names_do_not():
 def test_ffs_is_one_based():
     source = translate(assign(out_at(Literal("0")), Call("__ffs", [Literal("8")]))).metal_source
     assert "cudam_ffs(8)" in source
-    assert "return x == 0 ? 0 : int(ctz(x)) + 1;" in source
+    assert "return x == 0 ? 0 : int(metal::ctz(x)) + 1;" in source
 
 
 def test_atomic_add_makes_the_buffer_atomic():
@@ -162,5 +162,5 @@ def test_device_function_receives_builtins_it_reads():
     k = kernel(assign(out_at(Literal("0")), Call("lane")))
     source = KernelTranslator().translate(TranslationUnit(declarations=[helper, k])).metal_source
     assert "inline int lane(uint3 threadIdx)" in source
-    assert "out[0] = lane(threadIdx);" in source
+    assert "out[0] = ::lane(threadIdx);" in source
     assert "uint3 threadIdx [[thread_position_in_threadgroup]]" in source

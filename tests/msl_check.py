@@ -105,6 +105,13 @@ template <class T> T simd_shuffle_up(T, ushort);
 template <class T> T simd_shuffle_down(T, ushort);
 template <class T> T simd_shuffle_xor(T, ushort);
 {_math()}
+// Names CUDA code often uses itself; "using namespace metal" makes them clash.
+struct bias {{ explicit bias(float); }};
+struct level {{ explicit level(float); }};
+float dot(float3, float3);
+float length(float3);
+float clamp(float, float, float);
+float mix(float, float, float);
 }}
 """
 

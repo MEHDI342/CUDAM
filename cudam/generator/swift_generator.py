@@ -82,10 +82,6 @@ def generate_swift(result: TranslationResult, source_name: str = "") -> str:
     lines += [
         "",
         "import Metal",
-        "",
-        "public enum CUDAMError: Error {",
-        f"{INDENT}case functionNotFound(String)",
-        "}",
     ]
     for kernel in result.kernels:
         lines += [""] + _kernel_class(kernel)
@@ -131,11 +127,16 @@ def _kernel_class(kernel: KernelInfo) -> List[str]:
     doc = [
         f"/// Metal translation of the CUDA kernel `{kernel.name}`.",
         "public final class " + name + " {",
+        # Nested, so several generated files can live in one Swift module.
+        f"{INDENT}public enum LaunchError: Error {{",
+        f"{INDENT * 2}case functionNotFound(String)",
+        f"{INDENT}}}",
+        "",
         f"{INDENT}public let pipeline: MTLComputePipelineState",
         "",
         f"{INDENT}public init(device: MTLDevice, library: MTLLibrary) throws {{",
         f"{INDENT * 2}guard let function = library.makeFunction(name: \"{kernel.name}\") else {{",
-        f"{INDENT * 3}throw CUDAMError.functionNotFound(\"{kernel.name}\")",
+        f"{INDENT * 3}throw LaunchError.functionNotFound(\"{kernel.name}\")",
         f"{INDENT * 2}}}",
         f"{INDENT * 2}pipeline = try device.makeComputePipelineState(function: function)",
         f"{INDENT}}}",
